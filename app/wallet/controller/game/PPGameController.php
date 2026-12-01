@@ -65,6 +65,7 @@ class PPGameController
             'providerId' => (string)($params['providerId'] ?? ''),
             'userId' => (string)($params['userId'] ?? ''),
             'hash_fp' => substr(md5((string)($params['hash'] ?? '')), 0, 12),
+            'params' =>$params
         ]);
         try {
             if (!$this->service->verifyHash($params)) {
