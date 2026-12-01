@@ -1153,9 +1153,11 @@ function doSettlement($id, int $userId = 0, string $userName = ''): void
  * @param string $path
  * @param int $is_system
  * @param bool $hasLottery
+ * @param int $adminId
+ * @param string $adminUsername
  * @return PlayerLotteryRecord|array|bool
- * @throws Exception
  * @throws PushException
+ * @throws Exception
  */
 function machineWash(
     Player  $player,
@@ -1197,18 +1199,20 @@ function machineWash(
         $gamingScore = 0; // 得分
         $money = 0; // 机台下分
         $washRemark = ''; // 下分备注（有赠点扣回时填充）
+        $isOfflineSong = false; // 线下 Song Slot 标志（TYPE_SLOT case 内赋真值）
+        $isOfflineSongSteelBall = false; // 线下 Song 钢珠标志（TYPE_STEEL_BALL case 内赋真值）
         //斯洛 需要判斷下分限制
         switch ($machine->type) {
             case GameType::TYPE_STEEL_BALL:
+                $isOfflineSongSteelBall = ($machine->machine_source == Machine::MACHINE_SOURCE_OFFLINE
+                    && $machine->control_type == Machine::CONTROL_TYPE_SONG);
+
                 // 弃台需要下转,下珠
                 if ($path == 'leave') {
-                    // ✅ 清除累计打码量（2026-07-30）
-                    // 玩家离开机台时，清除所有彩金的累计打码量
                     \app\service\LotteryServices::clearPlayerAccumulatedBet($player->id, $machine->type);
 
                     if ($machine->control_type == Machine::CONTROL_TYPE_MEI) {
-                        $services->sendCmd($services::PUSH . $services::PUSH_STOP, 0, 'player', $player->id,
-                            $is_system);
+                        $services->sendCmd($services::PUSH . $services::PUSH_STOP, 0, 'player', $player->id, $is_system);
                         if ($services->auto == 1) {
                             $services->sendCmd($services::AUTO_UP_TURN, 0, 'player', $player->id, $is_system);
                         }
@@ -1233,16 +1237,19 @@ function machineWash(
                         }
                     }
                 }
-                $services->sendCmd($services::MACHINE_POINT, 0, 'player', $player->id, $is_system);
-                $services->sendCmd($services::WIN_NUMBER, 0, 'player', $player->id, $is_system);
-                $gamingTurnPoint = $services->player_win_number ?? 0;
-                $money = $services->point ?? 0;
-                // switch（换台）同样是放弃当前机台，赠点扣回逻辑与 leave 一致
-                if (!empty($giftPoint) && in_array($path, ['leave', 'switch'])) {
-                    $moneyBeforeGift = $money;
-                    $money = max($money - $giftPoint['gift_point'], 0);
-                    $washRemark = '弃台扣回开分赠点 ' . $giftPoint['gift_point'] . ' 分，扣前 ' . $moneyBeforeGift . ' 分，实退 ' . $money . ' 分';
-                    MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL, MachineLogger::DIR_EVENT, 'gift_deduct', '弃台扣回赠點 gift_point=' . $giftPoint['gift_point'] . ' 扣前=' . $moneyBeforeGift . ' 扣後=' . $money, ['gift_cache' => $giftPoint]);
+
+                // 非 Song 线下钢珠：预读分数快照和礼金扣减（Song 线下全部在 songOfflineSteelBallWash 内完成）
+                if (!$isOfflineSongSteelBall) {
+                    $services->sendCmd($services::MACHINE_POINT, 0, 'player', $player->id, $is_system);
+                    $money = $services->point ?? 0;
+                    $services->sendCmd($services::WIN_NUMBER, 0, 'player', $player->id, $is_system);
+                    $gamingTurnPoint = $services->player_win_number ?? 0;
+                    if (!empty($giftPoint) && in_array($path, ['leave', 'switch'])) {
+                        $moneyBeforeGift = $money;
+                        $money = max($money - $giftPoint['gift_point'], 0);
+                        $washRemark = '弃台扣回开分赠点 ' . $giftPoint['gift_point'] . ' 分，扣前 ' . $moneyBeforeGift . ' 分，实退 ' . $money . ' 分';
+                        MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL, MachineLogger::DIR_EVENT, 'gift_deduct', '弃台扣回赠點 gift_point=' . $giftPoint['gift_point'] . ' 扣前=' . $moneyBeforeGift . ' 扣後=' . $money, ['gift_cache' => $giftPoint]);
+                    }
                 }
                 break;
             case GameType::TYPE_SLOT:
@@ -1264,10 +1271,24 @@ function machineWash(
                     $services->sendCmd($services::STOP_THREE, 0, 'player', $player->id, $is_system);
                 }
 
+                // 分数变化中直接拒绝洗分（防止玩家在下分窗口内互转分数）
+                if ($isOfflineSong) {
+                    if (\support\Cache::get("slot_score_changing_{$machine->id}")) {
+                        throw new Exception(trans('machine_score_changing', [], 'message'));
+                    }
+                }
+
                 // ⚠️ CRITICAL：读取分数后等待硬件响应稳定
                 $services->sendCmd($services::READ_SCORE, 0, 'player', $player->id, $is_system);
 
-                // 短暂延迟，确保硬件响应完全写入 Redis（避免读到中间状态）
+                // 快照立刻从 READ_SCORE 回复中取（sendCmd 返回即回复已写入 Redis）
+                // 不能放在 sleep 之后，心跳进程会在 100ms 内覆盖 card_score/machine_score
+                if ($isOfflineSong) {
+                    $cardScoreSnap = $services->card_score ?? 0;
+                    $machineScoreSnap = $services->machine_score ?? 0;
+                }
+
+                // 短暂延迟，确保 point 值稳定后再读取
                 usleep(100000);  // 100ms
 
                 $money = $services->point;  // 读取稳定后的值
@@ -1312,21 +1333,14 @@ function machineWash(
         DB::beginTransaction();
         try {
             $washResult = null;
-            // ⚠️ CRITICAL：只有 money > 0 时才创建洗分记录
-            // 防止竞态条件导致创建 0 分记录但硬件有分的情况
-            if ($money >= 0) {
-                $washResult = machineWashZero($player, $machine, $money, $is_system, (int)max($gamingPressure, 0),
-                    (int)max($gamingScore, 0), (int)max($gamingTurnPoint, 0), $path, $adminId, $adminUsername, $washRemark);
-                $machine = $washResult['machine'];
-            } elseif ($money == 0 && $path == 'leave') {
-                // 0 分弃台，只清理状态，不创建记录
-                MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL, MachineLogger::DIR_EVENT, MachineLogger::ACTION_WASH, '0分棄台不建立洗分記錄', ['machine_data' => $services->getMachineCache()]);
-            } elseif ($money == 0 && $path == 'down') {
-                // 🚨 0 分下分，说明发生了竞态条件！
-                // READ_SCORE 时读到 100 分，但心跳更新成了 0
-                // 这种情况不能静默成功，必须报错让玩家重试
-                MachineLogger::error($machine->toArray(), MachineLogger::ACTION_WASH, '競態：下分時讀到0分 path='.$path, $services->getMachineCache(), MachineLogger::DIR_RESPONSE);
-                throw new Exception("下分失败：机台分数正在更新中，请稍后重试");
+            // Song 线下钢珠：DB记录在 WASH switch 内的 songOfflineSteelBallWash 完成，此处跳过
+            if (!($isOfflineSongSteelBall)) {
+                // ⚠️ CRITICAL：只有 money > 0 时才创建洗分记录
+                if ($money >= 0) {
+                    $washResult = machineWashZero($player, $machine, $money, $is_system, (int)max($gamingPressure, 0),
+                        (int)max($gamingScore, 0), (int)max($gamingTurnPoint, 0), $path, $adminId, $adminUsername, $washRemark);
+                    $machine = $washResult['machine'];
+                }
             }
         if ($path == 'leave') {
             if ($services->keeping == 1) {
@@ -1364,27 +1378,46 @@ function machineWash(
         // ✅ 硬件清零指令（在事务内执行，失败可回滚）
         switch ($machine->type) {
             case GameType::TYPE_STEEL_BALL:
-                $services->sendCmd($services::WASH_ZERO, 0, 'player', $player->id, $is_system);
-                // CLEAR_LOG 仅重置得分计数器，非财务关键指令。
-                // 机台回复可能是短心跳（<36字符），导致 executeOneWayCommand 超时。
-                // 软性失败：记录警告，不回滚已确认的 WASH_ZERO。
-                try {
-                    $services->sendCmd($services::CLEAR_LOG, 0, 'player', $player->id, $is_system);
-                } catch (\Exception $clearLogError) {
-                    MachineLogger::warning($machine->toArray(), 'clear_log', 'CLEAR_LOG 指令失敗（非關鍵），洗分繼續: ' . $clearLogError->getMessage(), $services->getMachineCache(), MachineLogger::DIR_EVENT);
+                if ($isOfflineSongSteelBall) {
+                    // Song 线下钢珠：完整独立流程（WIN_NUMBER→WASH_ZERO→礼金→DB→CLEAR_LOG→Redis清零）
+                    $washResult = songOfflineSteelBallWash($player, $machine, $giftPoint ?? [], $path, $is_system, $adminId, $adminUsername);
+                    $machine = $washResult['machine'];
+                } else {
+                    $services->sendCmd($services::WASH_ZERO, 0, 'player', $player->id, $is_system);
+                    // CLEAR_LOG 仅重置得分计数器，软性失败不阻断流程
+                    try {
+                        $services->sendCmd($services::CLEAR_LOG, 0, 'player', $player->id, $is_system);
+                    } catch (\Exception $clearLogError) {
+                        MachineLogger::warning($machine->toArray(), 'clear_log', 'CLEAR_LOG 指令失敗（非關鍵），洗分繼續: ' . $clearLogError->getMessage(), $services->getMachineCache(), MachineLogger::DIR_EVENT);
+                    }
                 }
                 break;
             case GameType::TYPE_SLOT:
                 // ⚠️ CRITICAL：洗分前二次确认机台分数，防止竞态条件
                 // 如果此时 point = 0 但 money > 0，说明被心跳更新了，需要报错
                 $services->sendCmd($services::READ_SCORE, 0, 'player', $player->id, $is_system);
+                // 立刻从指令回复中捕获最新值（EA C4 回复同时更新 card_score 和 machine_score）
+                // 不能延迟读取，心跳进程可能随时覆盖 Redis 中的值
                 $realPoint = $services->point;
+                $freshCardScore = $services->card_score ?? 0;
+                $freshMachineScore = $services->machine_score ?? 0;
 
                 MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL, MachineLogger::DIR_RESPONSE, 'wash_zero', '二次確認機台分數 實際分數='.$realPoint.' 記錄金額='.$money, ['machine_data' => $services->getMachineCache()]);
 
                 if ($money > 0 && $realPoint == 0) {
                     // 数据库记录了下分，但硬件已经是 0，数据不一致！
                     throw new Exception("洗分失败：数据不一致（记录{$money}分，硬件0分）");
+                }
+
+                // 二次比对快照：确认 card_score/machine_score 在读分到 WASH_ZERO 之间未被互转
+                // 使用指令回复直接捕获的值（freshCardScore/freshMachineScore），而非 Redis 缓存
+                if ($isOfflineSong) {
+                    if ($freshCardScore !== ($cardScoreSnap ?? 0) || $freshMachineScore !== ($machineScoreSnap ?? 0)) {
+                        MachineLogger::warning($machine->toArray(), 'wash_score_race',
+                            "[Slot洗分] 分數快照異動 卡分:" . ($cardScoreSnap ?? 0) . "→{$freshCardScore} 機分:" . ($machineScoreSnap ?? 0) . "→{$freshMachineScore}，洗分取消",
+                            $services->getMachineCache(), MachineLogger::DIR_EVENT);
+                        throw new Exception(trans('wash_score_race', [], 'message'));
+                    }
                 }
 
                 if ($realPoint > 0) {
@@ -1517,7 +1550,10 @@ function machineWash(
         // ✅ Redis 清零操作（硬件已清零，同步 Redis）
         switch ($machine->type) {
             case GameType::TYPE_STEEL_BALL:
-                $services->player_win_number = 0;
+                // Song 线下钢珠已在 songOfflineSteelBallWash 内清零
+                if (!($isOfflineSongSteelBall)) {
+                    $services->player_win_number = 0;
+                }
                 break;
             case GameType::TYPE_SLOT:
                 // [打码量诊断] 清零前记录本局末尾状态
@@ -1532,8 +1568,8 @@ function machineWash(
                     '玩家洗分/离场，本局押分清零',
                     [
                         'player_id'       => $player->id,
-                        'gaming_pressure' => $gamingPressure ?? 0,
-                        'gaming_score'    => $gamingScore    ?? 0,
+                        'gaming_pressure' => $gamingPressure,
+                        'gaming_score'    => $gamingScore,
                         'bet_raw'         => (float)$services->bet,
                         'player_pressure' => (float)$services->player_pressure,
                         'path'            => $path ?? 'wash',
@@ -1637,8 +1673,31 @@ function machineWash(
             if (!$committed) {
                 DB::rollback();
             }
-            // wash 失败时也清除 gift_cache，防止残留阻塞下一次上分（DB 已回滚，gift_cache 也无效）
-            if (in_array($path ?? 'down', ['leave', 'switch'])) {
+            // Song 线下钢珠：WASH_ZERO 可能已在机台物理执行（出珠），但回覆未到导致超时。
+            // DB 已回滚，玩家余额和洗分记录均未写入，机台分数可能已为 0。
+            // 记录以便运营人工核查补款（机台再次洗分会读到 0 分而报错）。
+            if ($isOfflineSongSteelBall) {
+                MachineLogger::error(
+                    $machine->toArray(),
+                    MachineLogger::ACTION_WASH,
+                    '[Song线下钢珠] 洗分异常：WASH_ZERO 可能已物理执行，但 DB 已回滚，玩家未入账，需人工核查',
+                    [
+                        'player_id'    => $player->id,
+                        'path'         => $path ?? 'down',
+                        'last_point'   => $services->point ?? 0,   // 洗分前最后一次心跳读到的分数
+                        'washed_point' => $services->washed_point ?? 0, // WASH_ZERO 回覆分数（0=未收到回覆）
+                        'error'        => $e->getMessage(),
+                    ],
+                    MachineLogger::DIR_EVENT
+                );
+            }
+            // wash 失败时清除 gift_cache（DB 已回滚，gift_cache 也无效）
+            // 例外：CF 回复（机台未执行任何操作），gift_cache 仍有效，保留供玩家重试使用
+            $skipGiftClear = \support\Cache::get("wash_cf_no_gift_clear_{$machine->id}");
+            if ($skipGiftClear) {
+                \support\Cache::delete("wash_cf_no_gift_clear_{$machine->id}");
+            }
+            if (!$skipGiftClear && in_array($path ?? 'down', ['leave', 'switch'])) {
                 try {
                     Cache::delete('gift_cache_' . $machine->id . '_' . $player->id);
                 } catch (\Exception $cacheErr) {
@@ -1696,11 +1755,225 @@ function machineWash(
         } catch (\Exception $lockError) {
             \support\Log::critical('[machineWash] 锁释放失败', [
                 'machine_id' => $machine->id,
-                'lock_key' => $actionLockerKey ?? null,
+                'lock_key' => $actionLockerKey,
                 'error' => $lockError->getMessage(),
             ]);
         }
     }
+}
+
+/**
+ * Song 线下钢珠完整洗分流程
+ *
+ * 完全独立，不依赖 machineWash 的预读分数步骤。
+ * 顺序：WIN_NUMBER → WASH_ZERO（取回覆分数）→ 礼金扣减 → DB记录 → CLEAR_LOG → Redis清零
+ * 在 DB::beginTransaction() 内调用；硬件失败可回滚。
+ *
+ * @throws Exception
+ */
+function songOfflineSteelBallWash(
+    Player  $player,
+    Machine $machine,
+    array   $giftPoint,
+    string  $path,
+    int     $is_system = 0,
+    int     $adminId = 0,
+    string  $adminUsername = ''
+): array
+{
+    $services = MachineServices::createServices($machine);
+
+    // 读转数（打码量计算用）
+    $services->sendCmd($services::WIN_NUMBER, 0, 'player', $player->id, $is_system);
+    $gamingTurnPoint = $services->player_win_number ?? 0;
+
+    // 下分：从回覆中取实际下分数，无需提前读分数快照
+    $services->sendCmd($services::WASH_ZERO, 0, 'player', $player->id, $is_system);
+    $money = $services->washed_point ?? 0;
+
+    MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL,
+        MachineLogger::DIR_EVENT, MachineLogger::ACTION_WASH,
+        '以WASH_ZERO回覆分數入賬 money=' . $money, ['machine_data' => $services->getMachineCache()]);
+
+    // 礼金扣回（弃台/换台时）
+    $washRemark = '';
+    if (!empty($giftPoint) && in_array($path, ['leave', 'switch'])) {
+        $moneyBeforeGift = $money;
+        $money           = max($money - $giftPoint['gift_point'], 0);
+        $washRemark      = '弃台扣回开分赠点 ' . $giftPoint['gift_point'] . ' 分，扣前 ' . $moneyBeforeGift . ' 分，实退 ' . $money . ' 分';
+        MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL,
+            MachineLogger::DIR_EVENT, 'gift_deduct',
+            '弃台扣回赠點 gift_point=' . $giftPoint['gift_point'] . ' 扣前=' . $moneyBeforeGift . ' 扣後=' . $money,
+            ['gift_cache' => $giftPoint]);
+    }
+
+    // DB 记录（以实际下分数为准）
+    $washResult = null;
+    if ($money > 0 || $path === 'leave') {
+        $washResult = machineWashSongOffline($player, $machine, (int)$money, $is_system,
+            (int)max($gamingTurnPoint, 0), $path, $adminId, $adminUsername, $washRemark);
+        $machine = $washResult['machine'];
+    } else {
+        MachineLogger::log($machine->toArray(), MachineLogger::SOURCE_SYSTEM, MachineLogger::STATUS_NORMAL,
+            MachineLogger::DIR_EVENT, MachineLogger::ACTION_WASH,
+            '機台下分0分，不建立洗分記錄', ['machine_data' => $services->getMachineCache()]);
+    }
+
+    // CLEAR_LOG（软性失败，不阻断流程）
+    try {
+        $services->sendCmd($services::CLEAR_LOG, 0, 'player', $player->id, $is_system);
+    } catch (\Exception $clearLogError) {
+        MachineLogger::warning($machine->toArray(), 'clear_log',
+            'CLEAR_LOG 指令失敗（非關鍵），洗分繼續: ' . $clearLogError->getMessage(),
+            $services->getMachineCache(), MachineLogger::DIR_EVENT);
+    }
+
+    // 清零转数计数器
+    $services->player_win_number = 0;
+
+    $beforeBalance = $washResult !== null ? $washResult['before_balance'] : \app\service\WalletService::getBalance($player->id);
+    return $washResult ?? [
+        'machine'        => $machine,
+        'game_amount'    => 0,
+        'before_balance' => $beforeBalance,
+        'after_balance'  => $beforeBalance,
+    ];
+}
+
+/**
+ * Song 线下钢珠/Slot 专用洗分DB记录
+ *
+ * 供 songOfflineSteelBallWash 调用，处理 PlayerGameRecord / PlayerGameLog / PlayerDeliveryRecord。
+ * $money 为 WASH_ZERO 硬件回覆的实际下分数，非预读快照。
+ *
+ * @throws Exception
+ */
+function machineWashSongOffline(
+    Player  $player,
+    Machine $machine,
+    int     $money,
+    int     $is_system = 0,
+    int     $gamingTurnPoint = 0,
+    string  $action = 'leave',
+    int     $adminId = 0,
+    string  $adminUsername = '',
+    string  $remark = ''
+): array
+{
+    try {
+        $services = MachineServices::createServices($machine);
+        $control_open_point = !empty($machine->control_open_point) ? $machine->control_open_point : 100;
+
+        /** @var PlayerGameRecord $gameRecord */
+        $gameRecord = PlayerGameRecord::query()->where('machine_id', $machine->id)
+            ->where('player_id', $player->id)
+            ->where('status', PlayerGameRecord::STATUS_START)
+            ->orderBy('created_at', 'desc')
+            ->first();
+
+        $beforeGameAmount = \app\service\WalletService::getBalance($player->id);
+        $game_amount     = 0;
+        $afterGameAmount = $beforeGameAmount;
+
+        if ($money > 0) {
+            $wash_point   = $money;
+            $game_amount  = (int)floor($money * ($machine->odds_x ?? 1) / ($machine->odds_y ?? 1));
+            $afterGameAmount = $beforeGameAmount + $game_amount;
+
+            if (!empty($gameRecord)) {
+                $gameRecord->wash_point         = bcadd($gameRecord->wash_point, $wash_point, 2);
+                $gameRecord->wash_amount        = bcadd($gameRecord->wash_amount, $game_amount, 2);
+                $gameRecord->after_game_amount  = $afterGameAmount;
+                if ($action === 'leave') {
+                    $gameRecord->status = PlayerGameRecord::STATUS_END;
+                    $diff = bcsub($gameRecord->wash_amount, $gameRecord->open_amount, 2);
+                    nationalPromoterSettlement([
+                        ['player_id' => $player->id, 'bet' => 0, 'diff' => $diff]
+                    ]);
+                    if (!empty($player->recommend_id)) {
+                        $recommendPromoter = Player::query()->find($player->recommend_id);
+                        $gameRecord->national_damage_ratio = $recommendPromoter->national_promoter->level_list->damage_rebate_ratio ?? 0;
+                    }
+                }
+                $gameRecord->save();
+            }
+
+            $playerGameLog = addPlayerGameLog($player, $machine, $gameRecord, $control_open_point);
+            $playerGameLog->wash_point          = $wash_point;
+            $playerGameLog->game_amount         = $game_amount;
+            $playerGameLog->before_game_amount  = $beforeGameAmount;
+            $playerGameLog->after_game_amount   = $afterGameAmount;
+            $playerGameLog->action              = ($action === 'leave' ? PlayerGameLog::ACTION_LEAVE : PlayerGameLog::ACTION_DOWN);
+            $playerGameLog->chip_amount         = bcmul($machine->machineCategory?->turn_used_point ?? 0, $gamingTurnPoint);
+            if (!empty($remark)) {
+                $playerGameLog->remark = $remark;
+            }
+            extracted($is_system, $playerGameLog, 0, 0, $gamingTurnPoint, $adminId, $adminUsername);
+
+            $playerDeliveryRecord = new PlayerDeliveryRecord;
+            $playerDeliveryRecord->player_id       = $player->id;
+            $playerDeliveryRecord->department_id   = $player->department_id;
+            $playerDeliveryRecord->target          = $playerGameLog->getTable();
+            $playerDeliveryRecord->target_id       = $playerGameLog->id;
+            $playerDeliveryRecord->machine_id      = $machine->id;
+            $playerDeliveryRecord->machine_name    = $machine->name;
+            $playerDeliveryRecord->machine_type    = $machine->type;
+            $playerDeliveryRecord->code            = $machine->code;
+            $playerDeliveryRecord->type            = PlayerDeliveryRecord::TYPE_MACHINE_DOWN;
+            $playerDeliveryRecord->source          = 'game_machine';
+            $playerDeliveryRecord->amount          = $game_amount;
+            $playerDeliveryRecord->amount_before   = $beforeGameAmount;
+            $playerDeliveryRecord->amount_after    = $afterGameAmount;
+            $playerDeliveryRecord->tradeno         = $playerGameLog->tradeno ?? '';
+            $playerDeliveryRecord->remark          = $playerGameLog->remark ?? '';
+            $playerDeliveryRecord->user_id         = $adminId;
+            $playerDeliveryRecord->user_name       = $adminUsername;
+            $playerDeliveryRecord->save();
+
+            $services->last_point_at    = time();
+            $services->player_wash_point = bcadd($services->player_wash_point ?? '0', (string)$wash_point);
+
+            \app\service\WalletService::checkMachineCrashAfterTransaction($player->id, $afterGameAmount, $beforeGameAmount);
+        } else {
+            $playerGameLog = addPlayerGameLog($player, $machine, $gameRecord, $control_open_point);
+            $playerGameLog->wash_point         = 0;
+            $playerGameLog->game_amount        = 0;
+            $playerGameLog->before_game_amount = $beforeGameAmount;
+            $playerGameLog->after_game_amount  = $beforeGameAmount;
+            $playerGameLog->action             = ($action === 'leave' ? PlayerGameLog::ACTION_LEAVE : PlayerGameLog::ACTION_DOWN);
+            $playerGameLog->chip_amount        = bcmul($machine->machineCategory?->turn_used_point ?? 0, $gamingTurnPoint);
+            if (!empty($remark)) {
+                $playerGameLog->remark = $remark;
+            }
+            extracted($is_system, $playerGameLog, 0, 0, $gamingTurnPoint, $adminId, $adminUsername);
+
+            if (!empty($gameRecord)) {
+                $gameRecord->after_game_amount = $beforeGameAmount;
+                if ($action === 'leave') {
+                    $gameRecord->status = PlayerGameRecord::STATUS_END;
+                    $diff = bcsub($gameRecord->wash_amount, $gameRecord->open_amount, 2);
+                    nationalPromoterSettlement([
+                        ['player_id' => $player->id, 'bet' => 0, 'diff' => $diff]
+                    ]);
+                    if (!empty($player->recommend_id)) {
+                        $recommendPromoter = Player::query()->find($player->recommend_id);
+                        $gameRecord->national_damage_ratio = $recommendPromoter->national_promoter->level_list->damage_rebate_ratio ?? 0;
+                    }
+                }
+                $gameRecord->save();
+            }
+            $services->last_point_at = time();
+        }
+    } catch (Exception $e) {
+        throw new Exception($e->getMessage());
+    }
+
+    return [
+        'machine'        => $machine,
+        'game_amount'    => $money > 0 ? $game_amount : 0,
+        'before_balance' => $beforeGameAmount,
+        'after_balance'  => $money > 0 ? $afterGameAmount : $beforeGameAmount,
+    ];
 }
 
 /**

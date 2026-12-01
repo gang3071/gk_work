@@ -192,6 +192,7 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
             $this->cacheDataKey . '_keeping_user_id',// 保留玩家ID
             $this->cacheDataKey . '_last_keep_at',   // 最后进入保留时间
             $this->cacheDataKey . '_lottery_record_id',    // 本次开奖记录ID（防止中断后更新错记录）
+            $this->cacheDataKey . '_washed_point',          // WASH_ZERO 回覆的实际下分数（跨进程通信用）
         ];
 
         // 推送到前端的关键字段
@@ -464,15 +465,20 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
     private function validateMessageLength(int $len, string $msg): void
     {
         // ✅ 新版工控新增：20（查询外部码表回复：46 EE xx xx EF xx xx xx S1 S2）
-        $validLengths = [10, 12, 14, 16, 20, 36, 46, 50, 58, 60];
+        // 26 = QUERY_REPLY_TURN(8) + 外部按键数据(18)，组合报文合法长度
+        // 18 = WASH_ZERO 回覆含 4 字节下分数（46 CC [code] [4B score] S1 S2 = 9 bytes）
+        $validLengths = [10, 12, 14, 16, 18, 20, 26, 36, 46, 50, 58, 60];
 
         if (!in_array($len, $validLengths)) {
             if ($len < 10) {
-                throw new Exception('指令長度錯誤: ' . $len);
+                throw new Exception('指令長度錯誤: ' . $len . ' 原始指令=' . $msg);
             }
 
             $hasB5B7 = (stripos($msg, 'b5') !== false || stripos($msg, 'b7') !== false);
-            MachineLogger::receiveResponse($this->machine->toArray(), 'message_parse', '收到非標準長度訊息，嘗試解析 長度=' . $len . ' 內容=' . $msg, $this->getMachineCache());
+            if (!$hasB5B7) {
+                // 含 b5/b7 外部按键数据的组合报文属正常，不记警告
+                MachineLogger::receiveResponse($this->machine->toArray(), 'message_parse', '收到非標準長度訊息，嘗試解析 長度=' . $len . ' 內容=' . $msg, $this->getMachineCache());
+            }
         }
     }
 
@@ -605,9 +611,9 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
         // 分离主指令和外部按钮数据
         [$mainCmd, $externalData] = $this->separateCommandWithExternal($msg, $len);
 
-        // 校验主指令的S1/S2
-        if (!$this->validateChecksumS1S2($mainCmd)) {
-            throw new Exception('指令S1/S2校驗失敗');
+        // 校验主指令的S1/S2（短格式查询回复8字符无独立S1S2，校验在外部数据末尾，跳过）
+        if (mb_strlen($mainCmd) > 8 && !$this->validateChecksumS1S2($mainCmd)) {
+            throw new Exception('指令S1/S2校驗失敗 原始指令=' . $mainCmd);
         }
 
         // 验证分机号
@@ -646,6 +652,15 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                 if (preg_match('/^b[57]/i', $possibleExt) && $this->validateChecksumS1S2($possibleMain)) {
                     return [$possibleMain, $possibleExt];
                 }
+            }
+        }
+
+        // 短格式查询回复（46ea/46eb/46ec/46ed）无独立S1S2，整体校验由外部数据末尾的S1S2承担
+        $shortQueryReplies = ['46ea', '46eb', '46ec', '46ed'];
+        if ($len >= 26 && in_array(strtolower(substr($msg, 0, 4)), $shortQueryReplies)) {
+            $possibleExt = substr($msg, 8);
+            if (preg_match('/^b[57]/i', $possibleExt)) {
+                return [substr($msg, 0, 8), $possibleExt];
             }
         }
 
@@ -1725,10 +1740,30 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
 
             // 下分回复（三次握手）
             case self::WASH_ZERO:
-                Redis::publish($this->machine->domain . ':' . $this->machine->port, '设备返回的消息');
                 $cmd = substr($msg, 0, 6);
 
-                MachineLogger::receiveResponse($this->machine->toArray(), 'wash', '收到下分回覆', $this->getMachineCache());
+                // CF 回复：本次无法下分（转数处理中），不做握手，设 flag
+                // washPoint 循环每 50ms 检查此 flag，检测到后立即中断并阻止重试
+                if (strtolower(substr($cmd, 4, 2)) === 'cf') {
+                    MachineLogger::warning($this->machine->toArray(), 'wash_cf',
+                        '[小松鋼珠線下-下分回覆] 收到CF回覆，本次無法下分（轉數處理中）',
+                        $this->getMachineCache(), MachineLogger::DIR_RESPONSE);
+                    \support\Cache::set("wash_cf_{$this->machine->id}", true, 10);
+                    break;
+                }
+
+                Redis::publish($this->machine->domain . ':' . $this->machine->port, '设备返回的消息');
+
+                // 解析 WASH_ZERO 实际下分数：cmd(3B) + score(3B或4B) + S1S2(2B)
+                // 3B 分数（msg=16chars）：hexdec(b0)*10000 + hexdec(b1)*100 + hexdec(b2)
+                // 4B 分数（msg=18chars）：hexdec(b0)*1000000 + hexdec(b1)*10000 + hexdec(b2)*100 + hexdec(b3)
+                $scoreHex = substr($msg, 6, strlen($msg) - 10); // 去掉 cmd(6) 和 S1S2(4)
+                $scoreBytes = str_split($scoreHex, 2);
+                $this->washed_point = count($scoreBytes) >= 4
+                    ? hexdec($scoreBytes[0]) * 1000000 + hexdec($scoreBytes[1]) * 10000 + hexdec($scoreBytes[2]) * 100 + hexdec($scoreBytes[3])
+                    : hexdec($scoreBytes[0]) * 10000 + hexdec($scoreBytes[1]) * 100 + (hexdec($scoreBytes[2] ?? '00'));
+
+                MachineLogger::receiveResponse($this->machine->toArray(), 'wash', '收到下分回覆 實際下分=' . $this->washed_point, $this->getMachineCache());
 
                 $this->setActionVersion($cmd);
                 $s1 = substr($msg, -4, 2);
@@ -1914,7 +1949,7 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
             // ✅ P0-14修复：SCORE_TO_POINT 已移至 handleCommandReply()（6位指令用$fun匹配）
 
             default:
-                throw new Exception('不存在的指令: ' . $action);
+                throw new Exception('不存在的指令: ' . $action . ' 原始指令=' . $msg);
         }
 
         return true;
@@ -2110,12 +2145,8 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                     if ($currentTurn >= self::MAX_TURN) {
                         throw new Exception("轉數已达上限({$currentTurn}/{self::MAX_TURN})，無法繼續上轉");
                     }
-                    Gateway::sendToUid($uid, hex2bin($this->createCmd($cmd, $data)));
-
-                    // ✅ 设置上转操作标记，防止turn变化被误判为消耗
-                    usleep(100000); // 等待100ms让机台处理命令
-                    Cache::set('turn_action_flag_' . $this->machine->id, true, 5);
-                    Gateway::sendToUid($uid, hex2bin($this->createCmd(self::MACHINE_TURN)));
+                    // 等待机版回复 46 CE CB S1 S2 再继续，防止心跳异常
+                    $this->machineAction($uid, $cmd, $source, $source_id);
                     break;
 
                 case self::POINT_TO_TURN:
@@ -2125,20 +2156,10 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                         throw new Exception("轉數已达上限({$currentTurn}/{self::MAX_TURN})，無法繼續上轉");
                     }
                     $this->machineAction($uid, $cmd, $source, $source_id);
-
-                    // ✅ 设置上转操作标记
-                    usleep(100000);
-                    Cache::set('turn_action_flag_' . $this->machine->id, true, 5);
-                    Gateway::sendToUid($uid, hex2bin($this->createCmd(self::MACHINE_TURN)));
                     break;
 
                 case self::TURN_DOWN_ALL:
                     $this->machineAction($uid, $cmd, $source, $source_id);
-
-                    // ✅ 设置下转操作标记
-                    usleep(100000);
-                    Cache::set('turn_action_flag_' . $this->machine->id, true, 5);
-                    Gateway::sendToUid($uid, hex2bin($this->createCmd(self::MACHINE_TURN)));
                     break;
 
                 case self::TURN_TO_POINT:
@@ -2167,12 +2188,17 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                     if ($this->score > 0) {
                         throw new Exception(trans('machine_sore_exist', ['{code}' => $this->machine->code, '{score}' => $this->score], 'message'));
                     }
-                    $auto = $this->auto;
-                    if ($auto == 1) {
-                        Gateway::sendToUid($uid, hex2bin($this->createCmd(self::AUTO_STOP)));
-                    } else {
-                        Gateway::sendToUid($uid, hex2bin($this->createCmd(self::AUTO_UP_TURN)));
-                    }
+                    // 等待机版回复（启动→46 CE CD，停止→46 CE CE），防止状态未同步
+                    $actualCmd = ($this->auto == 1) ? self::AUTO_STOP : self::AUTO_UP_TURN;
+                    $this->machineAction($uid, $actualCmd, $source, $source_id);
+                    break;
+
+                case self::REWARD_SWITCH:
+                case self::MACHINE_OPEN:
+                case self::MACHINE_CLOSE:
+                case self::PUSH_THREE:
+                case self::PUSH_ONE:
+                    $this->machineAction($uid, $cmd, $source, $source_id);
                     break;
 
                 case self::CHECK:
@@ -2188,6 +2214,13 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
             }
         } catch (Exception $e) {
             if (in_array($cmd, [self::OPEN_ANY_POINT, self::WASH_ZERO])) {
+                // CF 回复（转数处理中）：机台实际未执行任何操作，不锁机
+                // 立即清除旗标（防止重试误判）并保留 gift_cache 供玩家重试使用
+                if (\support\Cache::get("wash_cf_{$this->machine->id}")) {
+                    \support\Cache::delete("wash_cf_{$this->machine->id}");
+                    \support\Cache::set("wash_cf_no_gift_clear_{$this->machine->id}", true, 10);
+                    throw new Exception($e->getMessage());
+                }
                 $wasAlreadyLocked = $this->has_lock == 1;
                 $this->has_lock = 1;
                 MachineLogger::error($this->machine->toArray(), 'machine_lock', '指令執行異常-機台已鎖定 指令碼='.$cmd.' '.$e->getMessage(), $this->getMachineCache(), MachineLogger::DIR_COMMAND);
@@ -2724,14 +2757,14 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                 }
 
                 if ($handleDuration >= $expirationTime) {
-                    throw new Exception(trans('machine_action_fail', [], 'message'));
+                    throw new Exception('開分超時（機台10秒無回覆） cmd=' . $cmd);
                 }
                 usleep($sleep);
                 $handleDuration += $sleep;
             }
-        } catch (Exception) {
-            MachineLogger::error($this->machine->toArray(), MachineLogger::ACTION_OPEN, '開分失敗: 超時', $this->getMachineCache(), MachineLogger::DIR_RESPONSE);
-            throw new Exception(trans('machine_action_fail', [], 'message'));
+        } catch (Exception $e) {
+            MachineLogger::error($this->machine->toArray(), MachineLogger::ACTION_OPEN, '開分失敗: ' . $e->getMessage(), $this->getMachineCache(), MachineLogger::DIR_RESPONSE);
+            throw new Exception($e->getMessage());
         }
     }
 
@@ -2749,10 +2782,11 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
         int $attempts = 0
     ): void
     {
-        $maxRetries = 8;
-        $expirationTime = 10000000; // ✅ 10秒超时，匹配查询策略（最后一次查询在7秒）
+        $maxRetries = 3;
+        $expirationTime = 5000000; // 最後一次主動查詢在4秒，5秒給1秒回覆視窗後超時
 
         try {
+            $this->washed_point = 0; // 清除上次残留，防止超时重试时读到旧值
             $beforeActionTime = $this->setActionVersion($cmd);
             $sendCmd = $this->createCmd($cmd . 'c1', 0);
 
@@ -2764,14 +2798,20 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
             $sleep = 50000; // 50ms检查一次
             $checkCount = 0;
 
-            // ✅ 主动查询分数的时间节点（微秒）：1秒、2秒、3秒、5秒、7秒（间隔：1+1+1+2+2）
-            $queryIntervals = [1000000, 2000000, 3000000, 5000000, 7000000];
+            // 主动查询分数的时间节点（微秒）：1秒、2秒、3秒、4秒（5秒超时前各查一次）
+            $queryIntervals = [1000000, 2000000, 3000000, 4000000];
             $queryIndex = 0;
 
             while (true) {
-                $actionTime = $this->getActionVersion($cmd);
-                $checkCount++;
+                // CF 回复：machine 本次无法下分（转数处理中），立即中断等待，不重试
+                if (\support\Cache::get("wash_cf_{$this->machine->id}")) {
+                    MachineLogger::warning($this->machine->toArray(), 'wash_point',
+                        '[小松鋼珠線下-下分CF] 偵測到CF旗標，中斷等待迴圈',
+                        $this->getMachineCache(), MachineLogger::DIR_EVENT);
+                    throw new Exception('__wash_cf__');
+                }
 
+                $actionTime = $this->getActionVersion($cmd);
                 // ✅ 主动查询分数：在指定时间节点发送查询指令，提高响应速度
                 if ($queryIndex < count($queryIntervals) && $handleDuration >= $queryIntervals[$queryIndex]) {
                     try {
@@ -2793,8 +2833,7 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                 }
 
                 if ($handleDuration >= $expirationTime) {
-                    // ✅ 超时日志：记录详细状态
-                    MachineLogger::error($this->machine->toArray(), 'wash_point', '[小松鋼珠線下-下分超時] 等待機台回覆超時 嘗試次數=' . $attempts, $this->getMachineCache(), MachineLogger::DIR_EVENT);
+                    MachineLogger::warning($this->machine->toArray(), 'wash_point', '[小松鋼珠線下-下分超時] 等待機台回覆超時 嘗試次數=' . $attempts, $this->getMachineCache(), MachineLogger::DIR_EVENT);
                     throw new Exception(trans('machine_action_fail', [], 'message'));
                 }
 
@@ -2803,6 +2842,14 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
             }
         } catch (Exception $e) {
             $attempts++;
+
+            // CF 回复：不重试，直接向上抛出 machine_turn_processing 错误
+            if ($e->getMessage() === '__wash_cf__' || \support\Cache::get("wash_cf_{$this->machine->id}")) {
+                MachineLogger::warning($this->machine->toArray(), 'wash_point',
+                    '[小松鋼珠線下-下分CF] CF旗標阻斷重試，退出washPoint',
+                    $this->getMachineCache(), MachineLogger::DIR_EVENT);
+                throw new Exception(trans('machine_turn_processing', [], 'message'));
+            }
 
             // ✅ 重试日志
             if ($attempts < $maxRetries) {
