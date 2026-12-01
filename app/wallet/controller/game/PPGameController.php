@@ -3,6 +3,7 @@
 namespace app\wallet\controller\game;
 
 use app\Constants\TransactionType;
+use app\model\PlayGameRecord;
 use app\model\Player;
 use app\service\game\GameServiceFactory;
 use app\service\game\GameServiceInterface;
@@ -26,7 +27,8 @@ use support\Response;
  * 资金链路：RedisLuaScripts::atomicBet/atomicSettle/atomicCancel（原子扣款/派彩/退款）→
  * GameRecordCacheService 记录 → GameRecordSyncWorker 异步落 MySQL。
  * 注单模型（同 AS 范式，一局一单）：注单单号 = 局号 roundId，Bet/Result/Refund 共用同一单号；
- * Result 派彩经 atomicSettle 按单号直接更新下注单（win/diff 重算、标记已结算），下注 + 结算只产一条订单。
+ * Result 派彩经 atomicSettle 按单号直接更新下注单（win/diff 重算、标记已结算），下注 + 结算只产一条订单；
+ * 全输局（无 Result 派彩回调）由 EndRound 按 win=0 收口（同 AS withdraw completed=true 范式）。
  * 幂等：Bet/Result/BonusWin/JackpotWin/PromoWin/Adjustment/Refund 均以 reference 为交易唯一键，
  * 重试只返回实际玩家余额（文档 3.6/3.7 等）；transactionId 首次生成后缓存 pp:tx:{op}:{reference}。
  */
@@ -309,8 +311,6 @@ class PPGameController
                 $promoWin = round((float)$params['promoWinAmount'], 2);
             }
 
-            $this->logger->info('result',[$params]);
-
             $player = Player::query()->where('uuid', $params['userId'])->first();
             if ($err = $this->guardPlayer($player)) {
                 return $err;
@@ -320,8 +320,23 @@ class PPGameController
             // 注单单号 = 局号（同 AS 范式：一局一单，与 Bet 同单号）
             $orderNo = (string)$params['roundId'];
 
+            // 结算入口日志（排障：单号 / 交易号 / 赢奖）
+            $this->logger->info('result', [
+                'order_no' => $orderNo,
+                'reference' => $reference,
+                'player_id' => $player->id,
+                'win' => $totalWin,
+                'promo_win' => $promoWin,
+                'params' => $params,
+            ]);
+
             // 幂等：同 reference 重复派彩只创建一个交易（3.7）
             if ($existingTx = $this->existingTransactionId('result', $reference)) {
+                $this->logger->info('result 幂等重试：返回缓存响应', [
+                    'order_no' => $orderNo,
+                    'reference' => $reference,
+                    'transaction_id' => $existingTx,
+                ]);
                 return $this->winResponse($existingTx, $player);
             }
 
@@ -346,6 +361,11 @@ class PPGameController
 
             if (($result['ok'] ?? 0) !== 1) {
                 if (($result['error'] ?? '') === 'duplicate_settle') {
+                    $this->logger->info('result 重复结算（Lua 幂等）：返回成功', [
+                        'order_no' => $orderNo,
+                        'reference' => $reference,
+                        'result' => $result,
+                    ]);
                     return $this->winResponse($this->transactionId('result', $reference), $player);
                 }
                 $this->logger->error('PP result Lua 失败', ['params' => $params, 'result' => $result]);
@@ -369,6 +389,16 @@ class PPGameController
             ]);
             WalletService::checkMachineCrashAfterTransaction($player->id, (float)$result['balance'], $result['old_balance'] ?? null);
             logGameInteraction(self::PLATFORM, 'result', $params, ['result' => $result]);
+
+            // 结算结果日志（排障：订单收口状态 win/diff/settlement_status）
+            $this->logger->info('result 结算完成', [
+                'order_no' => $orderNo,
+                'reference' => $reference,
+                'player_id' => $player->id,
+                'win' => $totalWin,
+                'balance' => (float)$result['balance'],
+                'order' => $this->orderState($orderNo),
+            ]);
 
             return $this->winResponse($this->transactionId('result', $reference), $player, (float)$result['balance']);
         } catch (Exception $e) {
@@ -580,9 +610,10 @@ class PPGameController
         }
     }
 
-    // ==================== 3.10 EndRound（回合结束通知，可选，纯通知） ====================
+    // ==================== 3.10 EndRound（回合结束通知，可选） ====================
     // 请求必需 hash、userId、gameId、roundId、providerId；win 字段仅通知不作交易
     // 响应必需 cash、bonus、error、description（无 transactionId）；重复请求忽略并返回成功
+    // 全输局（无 Result 派彩回调）按 win=0 收口下注单，否则订单一直停在未结算
 
     public function endRound(Request $request): Response
     {
@@ -598,7 +629,18 @@ class PPGameController
             if ($err = $this->guardPlayer($player)) {
                 return $err;
             }
-            // 纯通知：只记日志不作账务，回合已结束/重复请求忽略并返回成功（3.10）
+
+            $orderNo = (string)$params['roundId'];
+            $this->logger->info('endRound', [
+                'order_no' => $orderNo,
+                'player_id' => $player->id,
+                'win' => (float)($params['win'] ?? 0),
+                'params' => $params,
+            ]);
+
+            // 全输局（无 Result 派彩）按 win=0 收口；已结算/已取消/无下注单则忽略（3.10 重复请求忽略）
+            $this->closeUnsettledRound($orderNo, $params);
+
             logGameInteraction(self::PLATFORM, 'endRound', $params, null);
             return $this->ppResponse([
                 'cash' => $this->service->balance(),
@@ -607,6 +649,63 @@ class PPGameController
         } catch (Exception $e) {
             return $this->handleException('endRound', $e, $params, 130);
         }
+    }
+
+    /**
+     * 全输局收口（同 AS withdraw completed=true 范式）：
+     * 输局无 Result 派彩回调，回合结束（EndRound）时按 win=0 收口下注单：
+     * diff = −bet、不动余额、标记已结算；已结算/已取消/无下注单则忽略。
+     */
+    private function closeUnsettledRound(string $roundId, array $params): void
+    {
+        if ($roundId === '') {
+            return;
+        }
+        $redis = Redis::connection();
+        $betKey = 'game:record:bet:' . self::PLATFORM . ':' . $roundId;
+        if (!$redis->exists($betKey)) {
+            $this->logger->info('endRound 收口跳过：下注单不存在', ['order_no' => $roundId]);
+            return;
+        }
+        $settlementStatus = (int)$redis->hGet($betKey, 'settlement_status');
+        if ($settlementStatus !== PlayGameRecord::SETTLEMENT_STATUS_UNSETTLED) {
+            $this->logger->info('endRound 收口跳过：订单已处理', [
+                'order_no' => $roundId,
+                'settlement_status' => $settlementStatus,
+            ]);
+            return;
+        }
+
+        // win=0 收口：diff = win − bet = −bet，不动余额（无派彩交易）
+        $closed = GameRecordCacheService::saveSettleIntoBet(self::PLATFORM, $roundId, [
+            'amount' => 0,
+            'is_final' => true,
+            'settle_type' => 'settle',
+            'original_data' => $params,
+        ]);
+
+        $this->logger->info('endRound 全输局收口', [
+            'order_no' => $roundId,
+            'closed' => $closed,
+            'order' => $this->orderState($roundId),
+        ]);
+    }
+
+    /** 订单收口状态（记录字段存分，返回元；用于结算/收口日志排障） */
+    private function orderState(string $orderNo): array
+    {
+        $redis = Redis::connection();
+        $order = $redis->hGetAll('game:record:bet:' . self::PLATFORM . ':' . $orderNo);
+        if (empty($order)) {
+            // 下注单缺失时看独立结算兜底单
+            $order = $redis->hGetAll('game:record:settle:' . self::PLATFORM . ':' . $orderNo);
+        }
+        return [
+            'bet' => round((int)($order['amount'] ?? 0) / 100, 2),
+            'win' => round((int)($order['win'] ?? 0) / 100, 2),
+            'diff' => round((int)($order['diff'] ?? 0) / 100, 2),
+            'settlement_status' => (int)($order['settlement_status'] ?? -1),
+        ];
     }
 
     // ==================== 3.15 Adjustment（真人游戏余额调整，可正可负） ====================
