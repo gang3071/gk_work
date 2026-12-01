@@ -201,7 +201,7 @@ class PPServiceInterface extends GameServiceFactory implements GameServiceInterf
             'language' => 'zt',
             'token' => $token,
             'externalPlayerId' => (string)$this->player->uuid,
-            'country' => (string)($this->config['country'] ?? 'TW'),
+            'country' => 'TW',
             'currency' => 'TWD',
             'platform' => 'MOBILE',
             'technology' => 'H5',
