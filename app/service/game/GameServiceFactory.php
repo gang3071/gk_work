@@ -45,6 +45,7 @@ class GameServiceFactory
     const TYPE_KT = 'KT'; // T9
     const TYPE_AS = 'AS'; // AS电子
     const TYPE_PP = 'PP'; // Pragmatic Play
+    const TYPE_GK = 'GK'; // GK
 
     /** @var Player $player */
     public $player;
@@ -113,6 +114,8 @@ class GameServiceFactory
                 return new TNineSlotV2ServiceInterface($player);
             case self::TYPE_KT:
                 return new KTServiceInterface($player);
+            case self::TYPE_GK:
+                return new GKServiceInterface($player);
             case self::TYPE_PP:
                 return new PPServiceInterface($player);
             case self::TYPE_AS:

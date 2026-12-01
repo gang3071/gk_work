@@ -173,6 +173,12 @@ return [
         'hash_key' => env('KT_HASH_KEY'),
         'agent' => env('KT_AGENT'),
     ],
+    'GK' => [
+        'api_domain' => env('GK_API_DOMAIN'),
+        'website' => env('GK_WEBSITE'),
+        'uppername' => env('GK_UPPERNAME'),
+        'key' => env('GK_KEY'),
+    ],
     'AS' => [
         'api_domain' => env('AS_API_DOMAIN'),
         'partner_id' => env('AS_PARTNER_ID'),
