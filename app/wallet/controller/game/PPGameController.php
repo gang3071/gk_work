@@ -105,6 +105,16 @@ class PPGameController
                 'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
                 'player_id' => $player->id,
             ]);
+            // [PP-TRACE] 回给 PP 的响应体（规范 3.4：必须含 userId/currency/cash/bonus/error/description）
+            $this->logger->info('[PP-TRACE] authenticate response', [
+                'host' => gethostname(),
+                'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+                'userId' => (string)$player->uuid,
+                'currency' => (string)$player->currency,
+                'cash' => $this->cash($player),
+                'bonus' => 0,
+                'error' => 0,
+            ]);
             return $this->ppResponse([
                 'userId' => (string)$player->uuid,
                 'currency' => (string)$player->currency,
@@ -727,6 +737,14 @@ class PPGameController
     /** PP 响应统一出口：200 + JSON 扁平结构，error/description 见文档 3.17 */
     private function ppResponse(array $data, int $error = 0, string $description = 'Success'): Response
     {
+        // [PP-TRACE] 任何回调的错误响应（balance/bet/result 等）统一留痕，成功响应不记避免刷屏
+        if ($error !== 0) {
+            $this->logger->warning('[PP-TRACE] ppResponse error', [
+                'host' => gethostname(),
+                'error' => $error,
+                'description' => $description,
+            ]);
+        }
         $payload = array_merge($data, ['error' => $error, 'description' => $description]);
         return new Response(200, ['Content-Type' => 'application/json'], json_encode($payload, JSON_UNESCAPED_UNICODE));
     }
