@@ -797,6 +797,9 @@ class PPGameController
             ]);
             return $this->ppResponse([], 6, 'Player is frozen');
         }
+        // 本控制器按请求构造 service（未传 player，$this->service->player 为 null），
+        // 而 service->balance() 等资金方法依赖 $this->player->id；所有回调都经此守卫，统一在此绑定
+        $this->service->player = $player;
         return null;
     }
 
