@@ -129,14 +129,36 @@ class PPGameController
     public function balance(Request $request): Response
     {
         $params = $request->post();
+        // [PP-TRACE] balance 是 authenticate 后第一个回调：userId 用 uuid 反查玩家，查不到即 error 2（PP 显示"账号未登入"）
+        $this->logger->info('[PP-TRACE] balance received', [
+            'host' => gethostname(),
+            'ip' => $request->getRealIp(),
+            'userId' => (string)($params['userId'] ?? ''),
+            'providerId' => (string)($params['providerId'] ?? ''),
+            'hash_fp' => substr(md5((string)($params['hash'] ?? '')), 0, 12),
+        ]);
         try {
             if (!$this->service->verifyHash($params)) {
+                // [PP-TRACE]
+                $this->logger->warning('[PP-TRACE] balance result: hash FAIL (error 5)', [
+                    'host' => gethostname(),
+                    'userId' => (string)($params['userId'] ?? ''),
+                ]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['userId', 'providerId'])) {
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             $player = Player::query()->where('uuid', $params['userId'])->first();
+            // [PP-TRACE] uuid 反查结果：not found 会走 guardPlayer 的 error 2
+            $this->logger->info('[PP-TRACE] balance uuid lookup', [
+                'host' => gethostname(),
+                'userId' => (string)$params['userId'],
+                'found' => !empty($player),
+                'player_id' => $player->id ?? null,
+                'status' => $player->status ?? null,
+                'currency' => $player->currency ?? null,
+            ]);
             if ($err = $this->guardPlayer($player)) {
                 return $err;
             }
@@ -146,6 +168,12 @@ class PPGameController
                 'bonus' => 0,
             ]);
         } catch (Exception $e) {
+            // [PP-TRACE]
+            $this->logger->error('[PP-TRACE] balance result: EXCEPTION', [
+                'host' => gethostname(),
+                'userId' => (string)($params['userId'] ?? ''),
+                'error' => $e->getMessage(),
+            ]);
             return $this->handleException('balance', $e, $params);
         }
     }
@@ -735,9 +763,19 @@ class PPGameController
     private function guardPlayer(?Player $player): ?Response
     {
         if (!$player) {
+            // [PP-TRACE] error 2 是"账号未登入"的最可能来源（玩家反查失败）
+            $this->logger->warning('[PP-TRACE] guardPlayer FAIL: player not found (error 2)', [
+                'host' => gethostname(),
+            ]);
             return $this->ppResponse([], 2, 'Player not found or is logged out');
         }
         if ((int)$player->status !== Player::STATUS_ENABLE) {
+            // [PP-TRACE]
+            $this->logger->warning('[PP-TRACE] guardPlayer FAIL: player frozen (error 6)', [
+                'host' => gethostname(),
+                'player_id' => $player->id,
+                'status' => $player->status,
+            ]);
             return $this->ppResponse([], 6, 'Player is frozen');
         }
         return null;
@@ -817,7 +855,8 @@ class PPGameController
     /** 异常统一出口：日志 + Telegram 告警 + 内部错误码（默认 100，EndRound 用 130） */
     private function handleException(string $action, Exception $e, array $params, int $error = 100): Response
     {
-        $this->logger->error('PP ' . $action . ' 异常: ' . $e->getMessage(), ['params' => $params, 'trace' => $e->getTraceAsString()]);
+        // [PP-TRACE] 任何回调（bet/result/refund 等）异常都会经过这里
+        $this->logger->error('[PP-TRACE] PP ' . $action . ' 异常: ' . $e->getMessage(), ['params' => $params, 'trace' => $e->getTraceAsString()]);
         $this->sendTelegramAlert(self::PLATFORM, $action . ' 异常', $e, ['params' => $params]);
         return $this->ppResponse([], $error, 'Internal error');
     }
