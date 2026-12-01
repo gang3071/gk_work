@@ -111,14 +111,14 @@ class PPGameController
                 'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
                 'userId' => (string)$player->uuid,
                 'currency' => (string)$player->currency,
-                'cash' => $this->cash($player),
+                'cash' => $this->service->balance(),
                 'bonus' => 0,
                 'error' => 0,
             ]);
             return $this->ppResponse([
                 'userId' => (string)$player->uuid,
                 'currency' => (string)$player->currency,
-                'cash' => $this->cash($player),
+                'cash' => $this->service->balance(),
                 'bonus' => 0,
                 'token' => (string)$params['token'],
                 'extraInfo' => ['promoAvailable' => (string)(config('game_platform.PP.promo_available') ?? 'y')],
@@ -175,7 +175,7 @@ class PPGameController
             }
             return $this->ppResponse([
                 'currency' => (string)$player->currency,
-                'cash' => $this->cash($player),
+                'cash' => $this->service->balance(),
                 'bonus' => 0,
             ]);
         } catch (Exception $e) {
@@ -601,7 +601,7 @@ class PPGameController
             // 纯通知：只记日志不作账务，回合已结束/重复请求忽略并返回成功（3.10）
             logGameInteraction(self::PLATFORM, 'endRound', $params, null);
             return $this->ppResponse([
-                'cash' => $this->cash($player),
+                'cash' => $this->service->balance(),
                 'bonus' => 0,
             ]);
         } catch (Exception $e) {
@@ -719,7 +719,7 @@ class PPGameController
                 ]);
             }
 
-            $cash = $this->cash($player);
+            $cash = $this->service->balance();
             if ($result !== null) {
                 $cash = (float)$result['balance'];
                 WalletService::checkMachineCrashAfterTransaction($player->id, $cash, $result['old_balance'] ?? null);
@@ -755,7 +755,7 @@ class PPGameController
         return $this->ppResponse([
             'transactionId' => $transactionId,
             'currency' => (string)$player->currency,
-            'cash' => $cash ?? $this->cash($player),
+            'cash' => $cash ?? $this->service->balance(),
             'bonus' => 0,
             'usedPromo' => 0,
         ]);
@@ -767,7 +767,7 @@ class PPGameController
         return $this->ppResponse([
             'transactionId' => $transactionId,
             'currency' => (string)$player->currency,
-            'cash' => $cash ?? $this->cash($player),
+            'cash' => $cash ?? $this->service->balance(),
             'bonus' => 0,
         ]);
     }

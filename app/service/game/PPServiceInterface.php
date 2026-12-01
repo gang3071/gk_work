@@ -232,6 +232,7 @@ class PPServiceInterface extends GameServiceFactory implements GameServiceInterf
             'error' => (string)($res['error'] ?? 'null'),
             'description' => (string)($res['description'] ?? ''),
             'has_game_url' => !empty($res['gameURL']),
+            'game_url' => (string)($res['gameURL'] ?? ''),
         ]);
         if ((string)($res['error'] ?? '1') !== '0' || empty($res['gameURL'])) {
             throw new GameException('PP 游戏启动失败: ' . ($res['description'] ?? 'unknown error'));
