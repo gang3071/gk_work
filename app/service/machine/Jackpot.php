@@ -393,7 +393,15 @@ class Jackpot extends MachineServices implements BaseMachine
                     // 任何失败都不能阻止后续的下珠指令。
                     try {
                         if (!empty($this->machine->gamingPlayer)) {
-                            (new LotteryServices())->setMachine($this->machine)->setPlayer($this->machine->gamingPlayer)->fixedPotCheckLottery($this->score);
+                            // 防止 bb_status/rush_status 状态抖动导致同一局重复触发固定彩金。
+                            // 闪烁时 lottery_record_id 会被更新为新值，不能用它做 key；
+                            // 改用 machine_id + 5s NX：闪烁在毫秒级，5s 完全足够去重，
+                            // 且只作用于心跳路径，不影响 functions.php 的洗分调用。
+                            $dedupKey = 'fixed_lottery_reward_dedup:' . $this->machine->id;
+                            $canRun = \support\Redis::connection()->client()->set($dedupKey, 1, ['NX', 'EX' => 5]);
+                            if ($canRun) {
+                                (new LotteryServices())->setMachine($this->machine)->setPlayer($this->machine->gamingPlayer)->fixedPotCheckLottery($this->score);
+                            }
                         }
                         if ($this->score > 0 && !empty($this->machine->gaming_user_id)) {
                             Client::send('play-activity', [

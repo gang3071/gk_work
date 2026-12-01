@@ -1360,12 +1360,16 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
                 // 记录结束帧原始数据，用于确认硬件实际发来的 score 值
                 MachineLogger::receiveResponse($this->machine->toArray(), 'lottery_end_score', '開獎結束幀得分原始數據 nowScore=' . $nowScore . ' lotteryScore=' . $lotteryScore, $this->getMachineCache());
 
-                // 触发彩池抽奖
+                // 触发彩池抽奖（防重：machine_id + 5s NX，挡住同一局的状态抖动重复触发）
                 if (!empty($this->machine->gamingPlayer)) {
-                    (new LotteryServices())
-                        ->setMachine($this->machine)
-                        ->setPlayer($this->machine->gamingPlayer)
-                        ->fixedPotCheckLottery($lotteryScore);
+                    $dedupKey = 'fixed_lottery_reward_dedup:' . $this->machine->id;
+                    $canRun = \support\Redis::connection()->client()->set($dedupKey, 1, ['NX', 'EX' => 5]);
+                    if ($canRun) {
+                        (new LotteryServices())
+                            ->setMachine($this->machine)
+                            ->setPlayer($this->machine->gamingPlayer)
+                            ->fixedPotCheckLottery($lotteryScore);
+                    }
                 }
 
                 // 线下版钢珠机不参与机台活动，不发送 play-activity 队列

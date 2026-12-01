@@ -830,6 +830,11 @@ LUA;
 
         // 循环检查多次派彩机会
         for ($i = 1; $i <= $participateTimes; $i++) {
+            // 每次迭代重新检查冷却期，防止首次中奖设置冷却期后循环继续重复派彩
+            if ($i > 1 && $this->isInCooldown($lottery->id)) {
+                break;
+            }
+
             // 记录总抽奖次数（仅随机彩金）
             if ($lottery->lottery_type == Lottery::LOTTERY_TYPE_RANDOM) {
                 $this->incrementLotteryStats($lottery->id, 'total', 1);
