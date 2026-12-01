@@ -198,14 +198,19 @@ class PPGameController
     public function bet(Request $request): Response
     {
         $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info('bet', [$params]);
         try {
             if (!$this->service->verifyHash($params)) {
+                $this->logger->warning('bet 拒绝：签名校验失败', ['params' => $params]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['userId', 'gameId', 'roundId', 'amount', 'reference', 'providerId', 'timestamp', 'roundDetails'])) {
+                $this->logger->warning('bet 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             if (!is_numeric($params['amount']) || (float)$params['amount'] < 0) {
+                $this->logger->warning('bet 拒绝：amount 非法', ['amount' => $params['amount'] ?? null]);
                 return $this->ppResponse([], 7, 'Bad parameters: amount');
             }
             $player = Player::query()->where('uuid', $params['userId'])->first();
@@ -219,8 +224,6 @@ class PPGameController
             if ($this->service->checkAndHandleMachineCrash()) {
                 return $this->ppResponse([], 1, 'Insufficient balance');
             }
-
-            $this->logger->info('bet',[$params]);
 
             $reference = (string)$params['reference'];
             $amount = round((float)$params['amount'], 2);
@@ -292,20 +295,26 @@ class PPGameController
     public function result(Request $request): Response
     {
         $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info('result', [$params]);
         try {
             if (!$this->service->verifyHash($params)) {
+                $this->logger->warning('result 拒绝：签名校验失败', ['params' => $params]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['userId', 'gameId', 'roundId', 'amount', 'reference', 'providerId', 'timestamp', 'roundDetails'])) {
+                $this->logger->warning('result 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             if (!is_numeric($params['amount']) || (float)$params['amount'] < 0) {
+                $this->logger->warning('result 拒绝：amount 非法', ['amount' => $params['amount'] ?? null]);
                 return $this->ppResponse([], 7, 'Bad parameters: amount');
             }
             // 促销天降奖励（R）：promoWin* 四字段须同现，金额必须加到 cash（3.7）
             $promoWin = 0.0;
             if (isset($params['promoWinAmount']) && $params['promoWinAmount'] !== '') {
                 if (!$this->hasAll($params, ['promoWinReference', 'promoCampaignID', 'promoCampaignType']) || !is_numeric($params['promoWinAmount'])) {
+                    $this->logger->warning('result 拒绝：promoWin* 参数不完整', ['params' => $params]);
                     return $this->ppResponse([], 7, 'Bad parameters: promoWin*');
                 }
                 $promoWin = round((float)$params['promoWinAmount'], 2);
@@ -313,22 +322,13 @@ class PPGameController
 
             $player = Player::query()->where('uuid', $params['userId'])->first();
             if ($err = $this->guardPlayer($player)) {
+                $this->logger->warning('result 拒绝：玩家不可用', ['userId' => $params['userId'] ?? null]);
                 return $err;
             }
             $reference = (string)$params['reference'];
             $totalWin = round((float)$params['amount'] + $promoWin, 2);
             // 注单单号 = 局号（同 AS 范式：一局一单，与 Bet 同单号）
             $orderNo = (string)$params['roundId'];
-
-            // 结算入口日志（排障：单号 / 交易号 / 赢奖）
-            $this->logger->info('result', [
-                'order_no' => $orderNo,
-                'reference' => $reference,
-                'player_id' => $player->id,
-                'win' => $totalWin,
-                'promo_win' => $promoWin,
-                'params' => $params,
-            ]);
 
             // 幂等：同 reference 重复派彩只创建一个交易（3.7）
             if ($existingTx = $this->existingTransactionId('result', $reference)) {
@@ -452,14 +452,19 @@ class PPGameController
     private function simpleWin(Request $request, string $action, array $required, string $transactionType, string $settleType): Response
     {
         $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info($action, [$params]);
         try {
             if (!$this->service->verifyHash($params)) {
+                $this->logger->warning($action . ' 拒绝：签名校验失败', ['params' => $params]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, $required)) {
+                $this->logger->warning($action . ' 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             if (!is_numeric($params['amount']) || (float)$params['amount'] < 0) {
+                $this->logger->warning($action . ' 拒绝：amount 非法', ['amount' => $params['amount'] ?? null]);
                 return $this->ppResponse([], 7, 'Bad parameters: amount');
             }
             $player = Player::query()->where('uuid', $params['userId'])->first();
@@ -529,11 +534,15 @@ class PPGameController
     public function refund(Request $request): Response
     {
         $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info('refund', [$params]);
         try {
             if (!$this->service->verifyHash($params)) {
+                $this->logger->warning('refund 拒绝：签名校验失败', ['params' => $params]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['userId', 'reference', 'providerId'])) {
+                $this->logger->warning('refund 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             $player = Player::query()->where('uuid', $params['userId'])->first();
@@ -618,35 +627,34 @@ class PPGameController
     public function endRound(Request $request): Response
     {
         $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info('endRound', [$params]);
         try {
             if (!$this->service->verifyHash($params)) {
+                $this->logger->warning('endRound 拒绝：签名校验失败', ['params' => $params]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['userId', 'gameId', 'roundId', 'providerId'])) {
+                $this->logger->warning('endRound 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             $player = Player::query()->where('uuid', $params['userId'])->first();
             if ($err = $this->guardPlayer($player)) {
+                $this->logger->warning('endRound 拒绝：玩家不可用', ['userId' => $params['userId'] ?? null]);
                 return $err;
             }
 
-            $orderNo = (string)$params['roundId'];
-            $this->logger->info('endRound', [
-                'order_no' => $orderNo,
-                'player_id' => $player->id,
-                'win' => (float)($params['win'] ?? 0),
-                'params' => $params,
-            ]);
-
             // 全输局（无 Result 派彩）按 win=0 收口；已结算/已取消/无下注单则忽略（3.10 重复请求忽略）
-            $this->closeUnsettledRound($orderNo, $params);
+            $this->closeUnsettledRound((string)$params['roundId'], $params);
 
             logGameInteraction(self::PLATFORM, 'endRound', $params, null);
+            // 响应契约（文档 3.10）：cash/bonus/error/description，无 transactionId
             return $this->ppResponse([
-                'cash' => $this->service->balance(),
+                'cash' => $this->cash($player),
                 'bonus' => 0,
             ]);
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
+            // Throwable 兜底：任何异常都回文档契约的 JSON（error=130），避免 500 破坏回调契约
             return $this->handleException('endRound', $e, $params, 130);
         }
     }
@@ -664,12 +672,12 @@ class PPGameController
         $redis = Redis::connection();
         $betKey = 'game:record:bet:' . self::PLATFORM . ':' . $roundId;
         if (!$redis->exists($betKey)) {
-            $this->logger->info('endRound 收口跳过：下注单不存在', ['order_no' => $roundId]);
+            $this->logger->info('收口跳过：下注单不存在', ['order_no' => $roundId]);
             return;
         }
         $settlementStatus = (int)$redis->hGet($betKey, 'settlement_status');
         if ($settlementStatus !== PlayGameRecord::SETTLEMENT_STATUS_UNSETTLED) {
-            $this->logger->info('endRound 收口跳过：订单已处理', [
+            $this->logger->info('收口跳过：订单已处理', [
                 'order_no' => $roundId,
                 'settlement_status' => $settlementStatus,
             ]);
@@ -684,7 +692,7 @@ class PPGameController
             'original_data' => $params,
         ]);
 
-        $this->logger->info('endRound 全输局收口', [
+        $this->logger->info('全输局收口', [
             'order_no' => $roundId,
             'closed' => $closed,
             'order' => $this->orderState($roundId),
@@ -715,14 +723,19 @@ class PPGameController
     public function adjustment(Request $request): Response
     {
         $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info('adjustment', [$params]);
         try {
             if (!$this->service->verifyHash($params)) {
+                $this->logger->warning('adjustment 拒绝：签名校验失败', ['params' => $params]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['userId', 'gameId', 'roundId', 'amount', 'reference', 'providerId', 'validBetAmount', 'timestamp'])) {
+                $this->logger->warning('adjustment 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
             if (!is_numeric($params['amount'])) {
+                $this->logger->warning('adjustment 拒绝：amount 非法', ['amount' => $params['amount'] ?? null]);
                 return $this->ppResponse([], 7, 'Bad parameters: amount');
             }
             $player = Player::query()->where('uuid', $params['userId'])->first();
@@ -974,7 +987,7 @@ class PPGameController
     }
 
     /** 异常统一出口：日志 + Telegram 告警 + 内部错误码（默认 100，EndRound 用 130） */
-    private function handleException(string $action, Exception $e, array $params, int $error = 100): Response
+    private function handleException(string $action, \Throwable $e, array $params, int $error = 100): Response
     {
         // [PP-TRACE] 任何回调（bet/result/refund 等）异常都会经过这里
         $this->logger->error('[PP-TRACE] PP ' . $action . ' 异常: ' . $e->getMessage(), ['params' => $params, 'trace' => $e->getTraceAsString()]);
