@@ -56,22 +56,54 @@ class PPGameController
     public function authenticate(Request $request): Response
     {
         $params = $request->post();
+        $token = (string)($params['token'] ?? '');
+        // [PP-TRACE] PP 回调入口：如果本条都没打出来，说明 PP 回调根本没打到这台 gk_work
+        $this->logger->info('[PP-TRACE] authenticate received', [
+            'host' => gethostname(),
+            'ip' => $request->getRealIp(),
+            'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+            'providerId' => (string)($params['providerId'] ?? ''),
+            'userId' => (string)($params['userId'] ?? ''),
+            'hash_fp' => substr(md5((string)($params['hash'] ?? '')), 0, 12),
+        ]);
         try {
             if (!$this->service->verifyHash($params)) {
+                // [PP-TRACE] hash 不过 = PP 后台 secret 与本机 game_platform.PP.secret 不一致
+                $this->logger->warning('[PP-TRACE] authenticate result: hash FAIL (error 5)', [
+                    'host' => gethostname(),
+                    'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+                ]);
                 return $this->ppResponse([], 5, 'Invalid hash code');
             }
             if ($missing = $this->missing($params, ['token', 'providerId'])) {
                 return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
             }
-            $tokenData = $this->service->verifyToken((string)$params['token']);
+            $tokenData = $this->service->verifyToken($token);
             if ($tokenData === false) {
+                // [PP-TRACE] token 验签失败（verifyToken 内已有 MISS 日志），PP 游戏端会显示"账号未登入"
+                $this->logger->warning('[PP-TRACE] authenticate result: token FAIL (error 4)', [
+                    'host' => gethostname(),
+                    'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+                ]);
                 return $this->ppResponse([], 4, 'Authentication failed');
             }
             $player = Player::query()->where('id', (int)$tokenData['player_id'])->first();
             if ($err = $this->guardPlayer($player)) {
+                // [PP-TRACE]
+                $this->logger->warning('[PP-TRACE] authenticate result: player guarded', [
+                    'host' => gethostname(),
+                    'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+                    'player_id' => $tokenData['player_id'] ?? null,
+                ]);
                 return $err;
             }
             logGameInteraction(self::PLATFORM, 'authenticate', $params, ['player_id' => $player->id]);
+            // [PP-TRACE]
+            $this->logger->info('[PP-TRACE] authenticate result: OK', [
+                'host' => gethostname(),
+                'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+                'player_id' => $player->id,
+            ]);
             return $this->ppResponse([
                 'userId' => (string)$player->uuid,
                 'currency' => (string)$player->currency,
@@ -81,6 +113,12 @@ class PPGameController
                 'extraInfo' => ['promoAvailable' => (string)(config('game_platform.PP.promo_available') ?? 'y')],
             ]);
         } catch (Exception $e) {
+            // [PP-TRACE]
+            $this->logger->error('[PP-TRACE] authenticate result: EXCEPTION', [
+                'host' => gethostname(),
+                'token_fp' => \app\service\game\PPServiceInterface::tokenFp($token),
+                'error' => $e->getMessage(),
+            ]);
             return $this->handleException('authenticate', $e, $params);
         }
     }

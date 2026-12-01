@@ -105,6 +105,15 @@ class PPServiceInterface extends GameServiceFactory implements GameServiceInterf
             self::TOKEN_TTL,
             json_encode(['player_id' => $player->id, 'game_id' => $gameCode, 'created_at' => time()])
         );
+        // [PP-TRACE] token 签发：记录落点 Redis，用于排查"签发实例 ≠ 回调验签实例"
+        $this->log->info('[PP-TRACE] token created', [
+            'host' => gethostname(),
+            'token_fp' => self::tokenFp($token),
+            'player_id' => $player->id,
+            'game_id' => $gameCode,
+            'ttl' => self::TOKEN_TTL,
+            'redis' => self::redisTarget(),
+        ]);
         return $token;
     }
 
@@ -115,19 +124,60 @@ class PPServiceInterface extends GameServiceFactory implements GameServiceInterf
     public function verifyToken(string $token)
     {
         if ($token === '') {
+            // [PP-TRACE]
+            $this->log->info('[PP-TRACE] token verify: empty token', [
+                'host' => gethostname(),
+                'redis' => self::redisTarget(),
+            ]);
             return false;
         }
         $redis = \support\Redis::connection();
         $raw = $redis->get('pp:token:' . $token);
         if (!$raw) {
+            // [PP-TRACE] 验签失败：token 不在本实例 Redis（重点看 redis 字段与签发日志是否一致）
+            $this->log->warning('[PP-TRACE] token verify: MISS', [
+                'host' => gethostname(),
+                'token_fp' => self::tokenFp($token),
+                'redis' => self::redisTarget(),
+            ]);
             return false;
         }
         $data = json_decode((string)$raw, true);
         if (!is_array($data) || empty($data['player_id'])) {
+            // [PP-TRACE]
+            $this->log->warning('[PP-TRACE] token verify: payload broken', [
+                'host' => gethostname(),
+                'token_fp' => self::tokenFp($token),
+                'redis' => self::redisTarget(),
+            ]);
             return false;
         }
         $redis->expire('pp:token:' . $token, self::TOKEN_TTL);
+        // [PP-TRACE]
+        $this->log->info('[PP-TRACE] token verify: HIT', [
+            'host' => gethostname(),
+            'token_fp' => self::tokenFp($token),
+            'player_id' => $data['player_id'] ?? null,
+            'redis' => self::redisTarget(),
+        ]);
         return $data;
+    }
+
+    /** [PP-TRACE] token 指纹（日志脱敏，同一 token 在签发/验签/回调日志中指纹一致，可跨日志关联） */
+    public static function tokenFp(string $token): string
+    {
+        return substr(md5($token), 0, 12);
+    }
+
+    /** [PP-TRACE] 当前 token 落点 Redis（host:port/db，不含密码） */
+    public static function redisTarget(): string
+    {
+        return sprintf(
+            '%s:%s/db%s',
+            config('redis.default.host', '?'),
+            config('redis.default.port', '?'),
+            config('redis.default.database', '?')
+        );
     }
 
     // ==================== GameURL API（3.1.2，亚洲区必须） ====================
@@ -162,7 +212,27 @@ class PPServiceInterface extends GameServiceFactory implements GameServiceInterf
             $params['stylename'] = $stylename;
         }
         $params['hash'] = $this->makeHash($params);
+        // [PP-TRACE] GameURL 请求参数（secureLogin 脱敏、token 记指纹）
+        $this->log->info('[PP-TRACE] GameURL request', [
+            'host' => gethostname(),
+            'player_id' => $this->player->id,
+            'symbol' => $symbol,
+            'externalPlayerId' => (string)$this->player->uuid,
+            'currency' => (string)$this->player->currency,
+            'secureLogin' => substr((string)($this->config['secure_login'] ?? ''), 0, 3) . '***',
+            'token_fp' => self::tokenFp($token),
+            'api_domain' => (string)($this->config['api_domain'] ?? ''),
+        ]);
         $res = $this->doGameUrlRequest($params);
+        // [PP-TRACE] GameURL 响应：error/description 是 PP 侧拒绝原因（区别于回调验签失败）
+        $this->log->info('[PP-TRACE] GameURL response', [
+            'host' => gethostname(),
+            'player_id' => $this->player->id,
+            'token_fp' => self::tokenFp($token),
+            'error' => (string)($res['error'] ?? 'null'),
+            'description' => (string)($res['description'] ?? ''),
+            'has_game_url' => !empty($res['gameURL']),
+        ]);
         if ((string)($res['error'] ?? '1') !== '0' || empty($res['gameURL'])) {
             throw new GameException('PP 游戏启动失败: ' . ($res['description'] ?? 'unknown error'));
         }
