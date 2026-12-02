@@ -38,6 +38,7 @@ class GameServiceFactory
     const TYPE_O8 = 'O8'; // O8
     const TYPE_O8_STM = 'STM'; // O8_STM
     const TYPE_O8_HS = 'HS'; // O8_HS
+    const TYPE_O8_GAS = 'GAS'; // O8_GameArt
     const TYPE_TNINE = 'TNINE'; // T9
     const TYPE_TNINE_SLOT = 'TNINE_SLOT'; // T9电子 V2（t9-integration）
     const TYPE_KT = 'KT'; // T9
@@ -95,6 +96,7 @@ class GameServiceFactory
             case self::TYPE_O8:
             case self::TYPE_O8_STM:
             case self::TYPE_O8_HS:
+            case self::TYPE_O8_GAS:
                 return new O8ServiceInterface($player, $type);
             case self::TYPE_TNINE:
                 return new TNineServiceInterface($player);
