@@ -637,6 +637,7 @@ class O8GameController
 
                 $refPtxid = $order['refptxid'];
                 $refundAmount = $order['amt'] ?? 0;
+                $refundAmountInCents = (int)round($refundAmount * 100);
 
                 // UGS规范：检查订单是否存在（Lua未返回此错误）
                 $betRecordKey = "game:record:bet:O8:{$refPtxid}";
