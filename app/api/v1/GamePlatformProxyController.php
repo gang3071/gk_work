@@ -228,7 +228,20 @@ class GamePlatformProxyController
     {
         try {
             $player = $this->getPlayer($request);
+            // [PP-TRACE] 客户端入口（gk_api 代理转发）
+            Log::info('[PP-TRACE] client enterGame begin', [
+                'host' => gethostname(),
+                'x_player_id' => (string)$request->header('X-Player-Id', ''),
+                'has_auth_header' => $request->header('Authorization', '') !== '',
+                'player_id' => $player->id ?? null,
+                'game_id' => $request->post('game_id', $request->get('game_id', null)),
+            ]);
             if (empty($player)) {
+                // [PP-TRACE]
+                Log::warning('[PP-TRACE] client enterGame: player not resolved', [
+                    'host' => gethostname(),
+                    'x_player_id' => (string)$request->header('X-Player-Id', ''),
+                ]);
                 return $this->fail('玩家未登录或登录已过期');
             }
 
@@ -289,6 +302,14 @@ class GamePlatformProxyController
                 'player_id' => $player->id,
                 'game_id' => $game->id,
                 'platform' => $game->gamePlatform->code,
+            ]);
+            // [PP-TRACE] 完整进入游戏 URL（含 PP 会话参数，用于与 admin 入口逐段对比；排查完随 [PP-TRACE] 清理）
+            Log::info('[PP-TRACE] client enterGame OK', [
+                'host' => gethostname(),
+                'player_id' => $player->id,
+                'game_id' => $game->id,
+                'platform' => $game->gamePlatform->code,
+                'url' => (string)$gameUrl,
             ]);
 
             return $this->success([

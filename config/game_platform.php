@@ -53,13 +53,13 @@ return [
         'key' => env('ATG_KEY'),
     ],
     'ATG2' => [
-        'api_domain' => env('ATG2_API_DOMAIN', env('ATG_API_DOMAIN')), // 默认使用ATG域名
+        'api_domain' => env('ATG2_API_DOMAIN', env('ATG_API_DOMAIN')), // 榛樿浣跨敤ATG鍩熷悕
         'operator' => env('ATG2_OPERATOR'),
         'providerId' => env('ATG2_PROVIDERID'),
         'key' => env('ATG2_KEY'),
     ],
     'ATG3' => [
-        'api_domain' => env('ATG3_API_DOMAIN', env('ATG_API_DOMAIN')), // 默认使用ATG域名
+        'api_domain' => env('ATG3_API_DOMAIN', env('ATG_API_DOMAIN')), // 榛樿浣跨敤ATG鍩熷悕
         'operator' => env('ATG3_OPERATOR'),
         'providerId' => env('ATG3_PROVIDERID'),
         'key' => env('ATG3_KEY'),
@@ -173,11 +173,28 @@ return [
         'hash_key' => env('KT_HASH_KEY'),
         'agent' => env('KT_AGENT'),
     ],
+    'GK' => [
+        'api_domain' => env('GK_API_DOMAIN'),
+        'website' => env('GK_WEBSITE'),
+        'uppername' => env('GK_UPPERNAME'),
+        'key' => env('GK_KEY'),
+    ],
     'AS' => [
         'api_domain' => env('AS_API_DOMAIN'),
         'partner_id' => env('AS_PARTNER_ID'),
         'share_key' => env('AS_SHARE_KEY'),
         'brand_id' => env('AS_BRAND_ID'),
         'brand_domain_code' => env('AS_BRAND_DOMAIN_CODE'),
+    ],
+    'PP' => [
+        'api_domain' => env('PP_API_DOMAIN'),
+        'secure_login' => env('PP_SECURE_LOGIN'),
+        'secret' => env('PP_SECRET'),
+        'provider_id' => env('PP_PROVIDER_ID'),
+        'game_url_path' => env('PP_GAME_URL_PATH'),
+        'country' => env('PP_COUNTRY'),
+        'stylename' => env('PP_STYLE_NAME'),
+        'promo_available' => env('PP_PROMO_AVAILABLE'),
+        'lobby_symbol' => env('PP_LOBBY_SYMBOL'),
     ],
 ];

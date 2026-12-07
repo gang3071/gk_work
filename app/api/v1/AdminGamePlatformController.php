@@ -234,7 +234,19 @@ class AdminGamePlatformController
         try {
             $lang = $this->setLanguage($request);
             $player = $this->getPlayer($request);
+            // [PP-TRACE] admin 入口（gk_admin 调用）
+            Log::info('[PP-TRACE] admin enterGame begin', [
+                'host' => gethostname(),
+                'x_player_id' => (string)$request->header('X-Player-Id', ''),
+                'player_id' => $player->id ?? null,
+                'game_id' => $request->post('game_id', $request->get('game_id', null)),
+            ]);
             if (empty($player)) {
+                // [PP-TRACE]
+                Log::warning('[PP-TRACE] admin enterGame: player not resolved', [
+                    'host' => gethostname(),
+                    'x_player_id' => (string)$request->header('X-Player-Id', ''),
+                ]);
                 return $this->fail(trans('player_info_failed', [], 'admin_game_platform'));
             }
 
@@ -271,6 +283,14 @@ class AdminGamePlatformController
                 'player_id' => $player->id,
                 'game_id' => $game->id,
                 'platform' => $game->gamePlatform->code,
+            ]);
+            // [PP-TRACE] 完整进入游戏 URL（含 PP 会话参数，用于与 client 入口逐段对比；排查完随 [PP-TRACE] 清理）
+            Log::info('[PP-TRACE] admin enterGame OK', [
+                'host' => gethostname(),
+                'player_id' => $player->id,
+                'game_id' => $game->id,
+                'platform' => $game->gamePlatform->code,
+                'url' => (string)$gameUrl,
             ]);
 
             return $this->success([

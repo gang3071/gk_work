@@ -228,12 +228,30 @@ Route::group('/single-wallet', function () {
         Route::post('/bonus/status', [\app\wallet\controller\game\QTGameController::class, 'promotionStatus']);
         Route::post('/bonus/rewards', [\app\wallet\controller\game\QTGameController::class, 'rewards']);
     });
+    Route::group('/pp-solt-channel', function () {
+        // Pragmatic Play 单一钱包回调（Integration API Specification v3, Seamless Wallet 3.4-3.15）
+        Route::post('/authenticate.html', [\app\wallet\controller\game\PPGameController::class, 'authenticate']);
+        Route::post('/balance.html', [\app\wallet\controller\game\PPGameController::class, 'balance']);
+        Route::post('/bet.html', [\app\wallet\controller\game\PPGameController::class, 'bet']);
+        Route::post('/result.html', [\app\wallet\controller\game\PPGameController::class, 'result']);
+        Route::post('/bonusWin.html', [\app\wallet\controller\game\PPGameController::class, 'bonusWin']);
+        Route::post('/jackpotWin.html', [\app\wallet\controller\game\PPGameController::class, 'jackpotWin']);
+        Route::post('/promoWin.html', [\app\wallet\controller\game\PPGameController::class, 'promoWin']);
+        Route::post('/endRound.html', [\app\wallet\controller\game\PPGameController::class, 'endRound']);
+        Route::post('/refund.html', [\app\wallet\controller\game\PPGameController::class, 'refund']);
+        Route::post('/adjustment.html', [\app\wallet\controller\game\PPGameController::class, 'adjustment']);
+    });
     Route::group('/as-channel', function () {
         Route::post('/verify-session', [\app\wallet\controller\game\ASGameController::class, 'verifySession']);
         Route::post('/balance', [\app\wallet\controller\game\ASGameController::class, 'balance']);
         Route::post('/withdraw', [\app\wallet\controller\game\ASGameController::class, 'withdraw']);
         Route::post('/deposit', [\app\wallet\controller\game\ASGameController::class, 'deposit']);
         Route::post('/refund', [\app\wallet\controller\game\ASGameController::class, 'refund']);
+    });
+    Route::group('/gk-channel', function () {
+        Route::post('/api/getUsrBalance', [\app\wallet\controller\game\GKGameController::class, 'getUsrBalance']);
+        Route::post('/api/transfer2', [\app\wallet\controller\game\GKGameController::class, 'transfer']);
+        Route::post('/api/cancelTransfer2', [\app\wallet\controller\game\GKGameController::class, 'cancelTransfer']);
     });
 });
 Route::disableDefaultRoute();

@@ -109,6 +109,7 @@ return [
         'STM',         // SlotMill
         'HS',          // Hacksaw
         'QT',          // QT
+        'GK',          // GK
     ],
 
     /**
