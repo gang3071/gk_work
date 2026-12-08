@@ -14,6 +14,7 @@ use app\service\WalletService;
 use app\wallet\controller\game\GKGameController;
 use Carbon\Carbon;
 use Exception;
+use support\Cache;
 use support\Log;
 use WebmanTech\LaravelHttpClient\Facades\Http;
 
@@ -32,10 +33,11 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     ];
 
     public $path = [
-        'createPlayer' => '/api/Login2',
-        'gameLogin' => '/api/PlayGame',
-        'getGameHistories' => '/api/BetRecord',
-        'getGameList' => '/api/GameList',
+        'getToken' => '/auth/token',
+        'createPlayer' => '/auth/register',
+        'gameLogin' => '/auth/play',
+        'getGameList' => '/auth/games',
+        'getGameHistories' => '/api/report/bets',
     ];
 
     /**
@@ -60,22 +62,21 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     {
         $url = $this->config['api_domain'] . $this->path[$path];
 
-        $username = $params['username'] ?? '';
-        $time = Carbon::now('-04:00')->format('Ymd');  // 美東時間 UTC-4
-        $stringB = md5($this->config['website'] . $username . $this->config['key'] . $time);
-        $stringA = $this->randomString();  // 8-16 位隨機字串
-        $stringC = $this->randomString();  // 8-16 位隨機字串
+        $headers = [
+            'Content-Type' => 'application/json',
+            'Authorization' => 'Bearer ' . self::getToken()
+        ];
 
-        $params['website'] = $this->config['website'];
-        $params['uppername'] = $this->config['uppername'];
-        $params['key'] = $stringA . $stringB . $stringC;
-
-        $response = Http::asForm()->timeout(30)->post($url, $params);
+        $response = Http::asJson()
+            ->timeout(30)
+            ->withHeaders($headers)
+            ->post($url, $params);
 
         if (! $response->ok()) {
             $this->log->error('接口請求失敗', [
                 'url' => $url,
                 'params' => $params,
+                'headers' => $headers,
                 'status' => $response->status(),
                 'response' => $response->body()
             ]);
@@ -90,6 +91,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
             $this->log->error('回調數據無效', [
                 'url' => $url,
                 'params' => $params,
+                'headers' => $headers,
                 'status' => $response->status(),
                 'response' => $response->body()
             ]);
@@ -98,6 +100,68 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         }
 
         return $result;
+    }
+
+    /**
+     * 獲取 token (每分鐘最多 10 次)
+     * @return string|mixed
+     * @throws GameException
+     */
+    public function getToken()
+    {
+        $cacheKey = 'gw_access_token';
+        $token = Cache::get($cacheKey);
+
+        if (! empty($token)) {
+            return $token;
+        }
+
+        $url = $this->config['api_domain'] . $this->path['getToken'];
+
+        $headers = [
+            'x-operator' => $this->config['x_operator'],
+            'x-key' => $this->config['x_key']
+        ];
+
+        $response = Http::asJson()
+            ->timeout(30)
+            ->withHeaders($headers)
+            ->post($url);
+
+        if (! $response->ok()) {
+            $this->log->error('接口請求失敗', [
+                'url' => $url,
+                'headers' => $headers,
+                'status' => $response->status(),
+                'response' => $response->body()
+            ]);
+
+            throw new GameException(trans('system_busy', [], 'message'));
+        }
+
+        $result = $response->json();
+
+        if (empty($result['token'])) {
+            $this->log->error('回調數據無效', [
+                'url' => $url,
+                'headers' => $headers,
+                'status' => $response->status(),
+                'response' => $response->body()
+            ]);
+
+            throw new GameException(trans('system_busy', [], 'message'));
+        }
+
+        $expiresIn = $result['expiresIn'] ?? 3600;  // 預設 1 小時
+        $cacheSeconds = intval($expiresIn) - 300;  // 以防萬一提早 5 分鐘失效
+        Cache::set($cacheKey, $result['token'], $cacheSeconds);
+
+        Log::channel('gw_server')->info('成功取得 token', [
+            'token' => $result['token'],
+            'expires_in' => $expiresIn
+        ]);
+
+        return $result['token'];
     }
 
     /**
@@ -110,25 +174,18 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     public function gameLogin(Game $game, string $lang = 'zh-TW')
     {
         self::checkPlayer();
-        // ---------------------------------------- 先登入 ----------------------------------------
-        $params = [
-            'username' => $this->player->uuid,
-            'nickname' => $this->player->name  // 選填
-        ];
 
-        self::doCurl('createPlayer', $params);
-        // ---------------------------------------- 再進遊戲 ----------------------------------------
         $params = [
             'username' => $this->player->uuid,
-            'gamekind' => 5,  // 2:直播 3:指定賽事 ID 的直播 5:Slot Game
-            'gametype' => $game->game_extend->code,
-            'nickname' => $this->player->name,  // 選填
-            'lang' => $this->language[$lang],  // 選填
+            'enname' => $game->game_extend->code,
+            'ip' => request()->getRealIp(),
+            // 'minBet' => 1,  // 選填
+            // 'maxBet' => 1000000  // 選填
         ];
 
         $result = self::doCurl('gameLogin', $params);
 
-        if (empty($result['data']['url'])) {
+        if (empty($result['content']['url'])) {
             $this->log->error('進入遊戲失敗', [
                 'params' => $params,
                 'result' => $result,
@@ -137,7 +194,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
             throw new GameException(trans('system_busy', [], 'message'));
         }
 
-        return $result['data']['url'];
+        return $result['content']['url'];
     }
 
     /**
@@ -173,10 +230,46 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     {
         $params = [
             'username' => $this->player->uuid,
-            'nickname' => $this->player->name  // 選填
+            'operateId' => $this->config['operateId'],
+            'fullname' => $this->player->name  // 選填
         ];
 
         self::doCurl('createPlayer', $params);
+
+        return true;
+    }
+
+    /**
+     * 獲取遊戲列表
+     * @param $lang
+     * @return bool
+     */
+    public function getGameList(string $lang = 'zh-TW')
+    {
+        $result = self::doCurl('getGameList');
+
+        if (empty($result['content']['list'])) {
+            return true;
+        }
+
+        $insertData = [];
+
+        foreach ($result['content']['list'] as $value) {
+            $insertData[] = [
+                'platform_id' => $this->platform->id,
+                'logo' => $value['icon'],
+                'cate_id' => GameType::CATE_COMPUTER_GAME,
+                'code' => $value['enname'],
+                'game_id' => $value['enname'],
+                'name' => $value['name'],
+                'org_data' => json_encode($value),
+                'status' => 1
+            ];
+        }
+
+        if (! empty($insertData)) {
+            GameExtend::query()->upsert($insertData, ['platform_id', 'code']);
+        }
 
         return true;
     }
@@ -261,41 +354,6 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     }
 
     /**
-     * 獲取遊戲列表
-     * @param $lang
-     * @return bool
-     */
-    public function getGameList(string $lang = 'zh-TW')
-    {
-        $result = self::doCurl('getGameList');
-
-        if (empty($result['data']['gameList'])) {
-            return true;
-        }
-
-        $insertData = [];
-
-        foreach ($result['data']['gameList'] as $value) {
-            $insertData[] = [
-                'platform_id' => $this->platform->id,
-                'logo' => '',
-                'cate_id' => GameType::CATE_COMPUTER_GAME,
-                'code' => $value['gameID'],
-                'game_id' => $value['gameID'],
-                'name' => $value['content'] . ' ' . $value['gameName'],
-                'org_data' => json_encode($value),
-                'status' => 1
-            ];
-        }
-
-        if (! empty($insertData)) {
-            GameExtend::query()->upsert($insertData, ['platform_id', 'code']);
-        }
-
-        return true;
-    }
-
-    /**
      * 解密
      * @param $data
      * @return bool|int
@@ -331,23 +389,6 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         $this->player = $player;
 
         return true;
-    }
-
-    /**
-     * 產生隨機字串
-     * @param $length
-     * @return string
-     */
-    public function randomString(int $length = 10)
-    {
-        $characters = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-        $result = '';
-
-        for ($i = 0; $i < $length; $i++) {
-            $result .= $characters[random_int(0, strlen($characters) - 1)];
-        }
-
-        return $result;
     }
 
     public function lobbyLogin()

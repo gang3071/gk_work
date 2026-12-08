@@ -253,5 +253,11 @@ Route::group('/single-wallet', function () {
         Route::post('/api/transfer2', [\app\wallet\controller\game\GKGameController::class, 'transfer']);
         Route::post('/api/cancelTransfer2', [\app\wallet\controller\game\GKGameController::class, 'cancelTransfer']);
     });
+    Route::group('/gw-channel', function () {
+        Route::post('/balance', [\app\wallet\controller\game\GWGameController::class, 'balance']);
+        Route::post('/bet', [\app\wallet\controller\game\GWGameController::class, 'bet']);
+        Route::post('/bet-result', [\app\wallet\controller\game\GWGameController::class, 'betResult']);
+        Route::post('/cancel-bet', [\app\wallet\controller\game\GWGameController::class, 'cancelBet']);
+    });
 });
 Route::disableDefaultRoute();
