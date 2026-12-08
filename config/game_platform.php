@@ -197,4 +197,11 @@ return [
         'promo_available' => env('PP_PROMO_AVAILABLE'),
         'lobby_symbol' => env('PP_LOBBY_SYMBOL'),
     ],
+    'GW' => [
+        'api_domain' => env('GW_API_DOMAIN'),
+        'x_operator' => env('GW_X_OPERATOR'),
+        'operateId' => env('GW_OPERATE_ID'),
+        'x_key' => env('GW_X_KEY'),
+        'key' => env('GW_KEY'),
+    ],
 ];
