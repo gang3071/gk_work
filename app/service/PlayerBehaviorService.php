@@ -498,6 +498,11 @@ class PlayerBehaviorService
 
             $rows[] = [
                 'player_id' => $playerId,
+                'store_admin_id' => (int)$summary->store_admin_id,
+                'department_id' => (int)$summary->department_id,
+                'player_source' => (int)$summary->player_source,
+                'player_created_at' => $summary->player_created_at,
+                'is_test' => (int)$summary->is_test,
                 'last_login_at' => $row->last_login_at,
                 'last_machine_at' => $row->last_machine_at,
                 'last_game_at' => $row->last_game_at,
@@ -512,8 +517,23 @@ class PlayerBehaviorService
             return 0;
         }
 
-        return self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'],
-            ['last_login_at', 'last_machine_at', 'last_game_at', 'last_active_at', 'inactive_days', 'behavior_tag', 'updated_at']);
+        // Step3 只更新 Step2 已建立的 summary，避免 upsert 走 INSERT 時缺 NOT NULL 欄位
+        $updated = 0;
+        foreach ($rows as $row) {
+            $updated += (int)PlayerBehaviorSummary::query()
+                ->where('player_id', $row['player_id'])
+                ->update([
+                    'last_login_at' => $row['last_login_at'],
+                    'last_machine_at' => $row['last_machine_at'],
+                    'last_game_at' => $row['last_game_at'],
+                    'last_active_at' => $row['last_active_at'],
+                    'inactive_days' => $row['inactive_days'],
+                    'behavior_tag' => $row['behavior_tag'],
+                    'updated_at' => $row['updated_at'],
+                ]);
+        }
+
+        return $updated;
     }
 
     /**
