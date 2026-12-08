@@ -4,6 +4,7 @@ namespace app\wallet\controller\game;
 
 use app\Constants\TransactionType;
 use app\model\GameExtend;
+use app\model\PlayGameRecord;
 use app\model\Player;
 use app\service\game\GameServiceFactory;
 use app\service\game\GameServiceInterface;
@@ -59,6 +60,26 @@ class O8GameController
         self::API_CODE_TRANSACTION_ALREADY_CANCELLED => 'Transaction has already been cancelled',
         self::API_CODE_WAGER_TOO_EXPENSIVE => 'Insufficient funds to perform the operation',
     ];
+
+    /** 下注记录 Redis Key 前缀（与 RedisLuaScripts/GameRecordCacheService 保持一致） */
+    private const BET_RECORD_PREFIX = 'game:record:bet:O8:';
+
+    /** 结算兜底记录 Redis Key 前缀 */
+    private const SETTLE_RECORD_PREFIX = 'game:record:settle:O8:';
+
+    /**
+     * 同局关联标识字段（按反查优先级排列）。
+     * refptxid 指向的可能是上一笔交易的 ptxid（链式），同局交易还共享 roundid/externalroundid，
+     * 因此同局所有标识都登记映射、都参与反查，保证一局只归并到一条订单。
+     * ⚠️ 不可放入 externalgameid/gamecode 等游戏级字段——同游戏所有局都会被并成一单。
+     */
+    private const LINK_FIELDS = ['refptxid', 'roundid', 'externalroundid', 'betid', 'txid', 'ptxid'];
+
+    /** 同局交易归并映射：refptxid / 子交易 ptxid → 主订单号 */
+    private const TX_MAP_PREFIX = 'o8:tx:map:';
+
+    /** 同局交易归并映射 TTL（与下注记录同生命周期，1 小时内同局回调足够） */
+    private const TX_MAP_TTL = 3600;
 
     /** 排除签名验证的接口 */
     protected array $noNeedSign = [];
@@ -204,18 +225,21 @@ class O8GameController
                 }
                 $this->service->player = $player;
 
-                $orderNo = $order['ptxid'];
+                $orderNo = (string)$order['ptxid'];
+                $refPtxid = (string)($order['refptxid'] ?? '');
                 $bet = $order['amt'];  // 下注金额（元）
+
+                // ✅ 同局归并：按关联标识（refptxid/局号等）查已存在的主单
+                // （交易映射 → 下注记录 → 数据库），命中则本笔 bet 累加进主单，一局只产一条订单
+                $mergeOrderNo = $this->resolveMergeTarget($order, (int)$player->id, $orderNo);
 
                 //判断当前设备是否爆机
                 if ($this->service->checkAndHandleMachineCrash()) {
                     return $this->error($this->service->error);
                 }
 
-                // 查询平台ID
-                $platformId = GameExtend::query()
-                    ->where('code', $order['gamecode'])
-                    ->value('platform_id') ?? $this->service->platform->id;
+                // 查询平台ID（gamecode 经 GameExtend 映射，下注/结算/取消保持一致）
+                $platformId = $this->resolvePlatformId($order);
 
                 // Lua 原子下注（传入"元"，RedisLuaScripts 内部会转为"分"）
                 $luaParams = [
@@ -240,21 +264,11 @@ class O8GameController
                 // 审计日志
                 logLuaScriptCall('bet', 'O8', $player->id, $luaParams);
                 // 游戏交互日志
-                logGameInteraction('O8', 'refund', $params, [
-                    'ok' => $result['ok'],
-                    'balance' => $result['balance'],
-                ]);
-
-                // 游戏交互日志
-                logGameInteraction('O8', 'settle', $params, [
-                    'ok' => $result['ok'],
-                    'balance' => $result['balance'],
-                ]);
-
-                // 游戏交互日志
                 logGameInteraction('O8', 'bet', $params, [
                     'ok' => $result['ok'],
                     'balance' => $result['balance'],
+                    'order_no' => $orderNo,
+                    'merge_order_no' => $mergeOrderNo,
                 ]);
 
 
@@ -295,18 +309,57 @@ class O8GameController
                     continue;
                 }
 
-                // 保存下注记录到 Redis（供 GameRecordSyncWorker 同步和推送）
+                // 保存下注记录（供 GameRecordSyncWorker 同步和推送）
                 if ($result['ok'] === 1) {
-                    \app\service\GameRecordCacheService::saveBet('O8', [
-                        'order_no' => $orderNo,
-                        'player_id' => $player->id,
-                        'platform_id' => $platformId,
-                        'amount' => $bet,
-                        'game_code' => $order['gamecode'] ?? '',
-                        'original_data' => $order,
-                        'balance_before' => $result['old_balance'] ?? 0,
-                        'balance_after' => $result['balance'],
-                    ]);
+                    if ($mergeOrderNo !== null && $mergeOrderNo !== $orderNo) {
+                        // 同局追加下注：bet 累加进主单，不产生第二条订单
+                        $merged = $this->mergeBetIntoOrder(
+                            $mergeOrderNo,
+                            (int)$player->id,
+                            (float)$bet,
+                            (float)$result['balance']
+                        );
+                        if ($merged) {
+                            // 子交易记录只用于资金幂等（不入同步队列），标记并入主单供后续归并反查
+                            \support\Redis::hSet(self::BET_RECORD_PREFIX . $orderNo, 'merged_into', $mergeOrderNo);
+                            $this->rememberOrderLinks($order, $mergeOrderNo);
+                            $this->logger->info('O8同局下注归并进主单', [
+                                'order_no' => $orderNo,
+                                'merge_order_no' => $mergeOrderNo,
+                                'bet' => $bet,
+                            ]);
+                        } else {
+                            // 主单丢失（TTL 过期等）：回退独立订单，数据不丢失
+                            $this->logger->warning('O8同局下注归并失败：主单不存在，回退独立订单', [
+                                'order_no' => $orderNo,
+                                'refptxid' => $refPtxid,
+                            ]);
+                            \app\service\GameRecordCacheService::saveBet('O8', [
+                                'order_no' => $orderNo,
+                                'player_id' => $player->id,
+                                'platform_id' => $platformId,
+                                'amount' => $bet,
+                                'game_code' => $order['gamecode'] ?? '',
+                                'original_data' => $order,
+                                'balance_before' => $result['old_balance'] ?? 0,
+                                'balance_after' => $result['balance'],
+                            ]);
+                            $this->rememberOrderLinks($order, $orderNo);
+                        }
+                    } else {
+                        \app\service\GameRecordCacheService::saveBet('O8', [
+                            'order_no' => $orderNo,
+                            'player_id' => $player->id,
+                            'platform_id' => $platformId,
+                            'amount' => $bet,
+                            'game_code' => $order['gamecode'] ?? '',
+                            'original_data' => $order,
+                            'balance_before' => $result['old_balance'] ?? 0,
+                            'balance_after' => $result['balance'],
+                        ]);
+                        // 登记同局映射：后续下注/派彩按任一关联标识归并到本单
+                        $this->rememberOrderLinks($order, $orderNo);
+                    }
                 }
 
                 $return['transactions'][] = [
@@ -354,13 +407,25 @@ class O8GameController
                     continue;
                 }
 
-                $orderNo = $order['refptxid'];
+                $orderNo = (string)($order['refptxid'] ?? '');
+                $ptxid = (string)($order['ptxid'] ?? '');
                 $txtype = $order['txtype'];
+                $refPtxid = $orderNo;
+
+                // ✅ 同局归并：按关联标识（refptxid/局号等）查已存在的主单
+                // （交易映射 → 下注记录 → 数据库），一局只产一条订单
+                $mergeOrderNo = $this->resolveMergeTarget($order, (int)$player->id, $ptxid);
 
                 // ✅ 根据 txtype 区分 settle 和 cancel 操作
                 if ($txtype == 560) {
                     // Cancel 操作：从 Redis 读取原始下注金额
-                    $betRecordKey = "game:record:bet:O8:{$orderNo}";
+                    // 归并子单按其自身 ptxid 找记录（原子下注留下的幂等记录）；否则回退到主单
+                    $cancelOrderNo = $refPtxid;
+                    $betRecordKey = $this->existingRecordKey($refPtxid);
+                    if ($betRecordKey === null) {
+                        $cancelOrderNo = $mergeOrderNo ?? ($refPtxid !== '' ? $refPtxid : $ptxid);
+                        $betRecordKey = $this->existingRecordKey($cancelOrderNo) ?? self::BET_RECORD_PREFIX . $cancelOrderNo;
+                    }
                     if (!\support\Redis::exists($betRecordKey)) {
                         $this->logger->warning('O8取消交易失败：交易不存在', ['refptxid' => $orderNo]);
                         $currentBalance = \app\service\WalletService::getBalance($player->id);
@@ -415,8 +480,8 @@ class O8GameController
 
                     // Lua 原子取消（传入"元"，RedisLuaScripts 内部会转为"分"）
                     $luaParams = [
-                        'order_no' => $orderNo,
-                        'platform_id' => $this->service->platform->id,
+                        'order_no' => $cancelOrderNo,
+                        'platform_id' => $this->resolvePlatformId($order),
                         'refund_amount' => $refundAmount,  // ✅ 传入"元"
                         'transaction_type' => TransactionType::CANCEL_REFUND,
                         'original_data' => $order,
@@ -482,14 +547,30 @@ class O8GameController
                     // 保存取消记录到 Redis
                     if ($result['ok'] === 1) {
                         \app\service\GameRecordCacheService::saveCancel('O8', [
-                            'order_no' => $orderNo,
+                            'order_no' => $cancelOrderNo,
                             'player_id' => $player->id,
-                            'platform_id' => $this->service->platform->id,
+                            'platform_id' => $this->resolvePlatformId($order),
                             'refund_amount' => $refundAmount,
                             'original_data' => $order,
                             'balance_before' => $result['old_balance'] ?? 0,
                             'balance_after' => $result['balance'],
                         ]);
+
+                        // 归并子单撤销：主单 bet 同步扣减，避免同局汇总金额虚高
+                        $mergedInto = (string)\support\Redis::hGet($betRecordKey, 'merged_into');
+                        if ($mergedInto !== '') {
+                            $this->mergeBetIntoOrder(
+                                $mergedInto,
+                                (int)$player->id,
+                                -$refundAmount,
+                                (float)$result['balance']
+                            );
+                            $this->logger->info('O8归并子单撤销，主单bet扣减', [
+                                'order_no' => $cancelOrderNo,
+                                'merge_order_no' => $mergedInto,
+                                'refund_amount' => $refundAmount,
+                            ]);
+                        }
                     }
 
                     $this->logger->info('O8取消交易成功（Lua原子）', ['refptxid' => $orderNo]);
@@ -506,14 +587,130 @@ class O8GameController
 
                 // ✅ Settle 操作：直接使用 O8 传入的 amt 字段（派彩金额）
                 // O8 API 字段含义：
-                // - amt: 派彩金额（返还给玩家的总金额，包括本金）
+                // - amt: 派彩金额（本笔返还给玩家的金额，含本金；同局多段派彩逐笔累加）
                 // - turnover: 累计流水（统计用）
                 // - ggr: 累计GGR（统计用）
                 $settleAmount = $order['amt'] ?? 0;  // 派彩金额（元）
 
+                if ($mergeOrderNo !== null) {
+                    // ✅ 同局派彩归并：资金以本笔 ptxid 幂等入账（多段派彩各入账一次），
+                    // win 累加进主单、diff = win − bet 汇总，不产生第二条订单
+                    $luaParams = [
+                        'order_no' => $ptxid,   // 本笔派彩唯一幂等键
+                        'platform_id' => $this->resolvePlatformId($order),
+                        'amount' => $settleAmount,
+                        'diff' => $settleAmount,
+                        'transaction_type' => TransactionType::SETTLE,
+                        'original_data' => $order,
+                    ];
+
+                    validateLuaScriptParams($luaParams, [
+                        'order_no' => ['required', 'string'],
+                        'amount' => ['required', 'numeric'],
+                        'diff' => ['required', 'numeric'],
+                        'platform_id' => ['required', 'integer'],
+                        'transaction_type' => ['required', 'string'],
+                    ], 'atomicSettle');
+
+                    $result = RedisLuaScripts::atomicSettle($player->id, 'O8', $luaParams);
+
+                    // 审计日志
+                    logLuaScriptCall('settle', 'O8', $player->id, $luaParams);
+
+                    if ($result['ok'] === 0 && in_array($result['error'], ['duplicate_order', 'duplicate_settle'], true)) {
+                        $this->logger->info('O8结算重复请求（Lua检测）', [
+                            'order_no' => $ptxid,
+                            'merge_order_no' => $mergeOrderNo,
+                        ]);
+                        $return['transactions'][] = [
+                            'txid' => $orderNo,
+                            'ptxid' => $order['ptxid'],
+                            'bal' => round((float)$result['balance'], 2),
+                            'cur' => 'TWD',
+                            'dup' => true
+                        ];
+                        continue;
+                    }
+
+                    if ($result['ok'] === 0) {
+                        // 其他错误：该笔派彩未入账，按交易粒度返回 err
+                        $this->logger->error('O8同局派彩归并失败：入账未执行', [
+                            'order_no' => $ptxid,
+                            'merge_order_no' => $mergeOrderNo,
+                            'error' => $result['error'] ?? 'unknown',
+                        ]);
+                        $return['transactions'][] = [
+                            'txid' => $orderNo,
+                            'ptxid' => $order['ptxid'],
+                            'bal' => round((float)($result['balance'] ?? 0), 2),
+                            'cur' => 'TWD',
+                            'dup' => false,
+                            'err' => self::API_CODE_DATABASE_ERROR,
+                            'errdesc' => self::API_CODE_MAP[self::API_CODE_DATABASE_ERROR]
+                        ];
+                        continue;
+                    }
+
+                    if ($result['ok'] === 1) {
+                        $merged = $this->mergeSettleIntoOrder(
+                            $mergeOrderNo,
+                            (int)$player->id,
+                            (float)$settleAmount,
+                            $order
+                        );
+                        if (!$merged) {
+                            // 主单彻底丢失：回退独立结算单，派彩数据不丢失
+                            $this->logger->warning('O8同局派彩归并失败：主单不存在，回退独立结算单', [
+                                'order_no' => $ptxid,
+                                'refptxid' => $refPtxid,
+                            ]);
+                            \app\service\GameRecordCacheService::saveSettle('O8', [
+                                'order_no' => $ptxid,
+                                'player_id' => $player->id,
+                                'platform_id' => $this->resolvePlatformId($order),
+                                'amount' => $settleAmount,
+                                'diff' => $settleAmount,
+                                'game_code' => $order['gamecode'] ?? '',
+                                'original_data' => $order,
+                                'balance_before' => $result['old_balance'] ?? 0,
+                                'balance_after' => $result['balance'],
+                            ]);
+                            // 后续同局交易归并到本兜底单，避免再出第二条
+                            $this->rememberOrderLinks($order, $ptxid);
+                        } else {
+                            $this->logger->info('O8同局派彩归并进主单', [
+                                'order_no' => $ptxid,
+                                'merge_order_no' => $mergeOrderNo,
+                                'win' => $settleAmount,
+                            ]);
+                            $this->rememberOrderLinks($order, $mergeOrderNo);
+                        }
+
+                        // ✅ 结算成功后检查是否爆机，如果爆机则更新状态
+                        \app\service\WalletService::checkMachineCrashAfterTransaction(
+                            $player->id,
+                            $result['balance'],
+                            $result['old_balance'] ?? null
+                        );
+                    }
+
+                    $return['transactions'][] = [
+                        'txid' => $orderNo,
+                        'ptxid' => $order['ptxid'],
+                        'bal' => round((float)($result['balance'] ?? 0), 2),
+                        'cur' => 'TWD',
+                        'dup' => false
+                    ];
+                    continue;
+                }
+
+                // 无已有主单（refptxid 为空 / 归并未命中）：独立结算兜底
+                // order_no 取 refptxid，为空时用 ptxid，避免写坏单号
+                $standaloneOrderNo = $refPtxid !== '' ? $refPtxid : $ptxid;
+
                 // 计算实际变化金额（用于统计）
                 // diff = 派彩金额 - 下注金额 = amt - (从Redis读取的原始下注金额)
-                $betRecordKey = "game:record:bet:O8:{$orderNo}";
+                $betRecordKey = self::BET_RECORD_PREFIX . $standaloneOrderNo;
                 $originalBetAmount = 0;
                 if (\support\Redis::exists($betRecordKey)) {
                     // 🎯 单位转换：Redis存储的是"分"，转换为"元"用于计算 diff
@@ -526,8 +723,8 @@ class O8GameController
 
                 // Lua 原子结算（传入"元"，RedisLuaScripts 内部会转为"分"）
                 $luaParams = [
-                    'order_no' => $orderNo,
-                    'platform_id' => $this->service->platform->id,
+                    'order_no' => $standaloneOrderNo,
+                    'platform_id' => $this->resolvePlatformId($order),
                     'amount' => $settleAmount,  // ✅ 传入"元"
                     'diff' => $diffAmount,      // ✅ 传入"元"
                     'transaction_type' => TransactionType::SETTLE,
@@ -548,8 +745,8 @@ class O8GameController
                 // 审计日志
                 logLuaScriptCall('settle', 'O8', $player->id, $luaParams);
 
-                if ($result['ok'] === 0 && $result['error'] === 'duplicate_order') {
-                    $this->logger->info('O8结算重复请求（Lua检测）', ['order_no' => $orderNo]);
+                if ($result['ok'] === 0 && in_array($result['error'], ['duplicate_order', 'duplicate_settle'], true)) {
+                    $this->logger->info('O8结算重复请求（Lua检测）', ['order_no' => $standaloneOrderNo]);
                     $return['transactions'][] = [
                         'txid' => $orderNo,
                         'ptxid' => $order['ptxid'],
@@ -563,9 +760,9 @@ class O8GameController
                 // 保存结算记录到 Redis（供 GameRecordSyncWorker 同步和推送）
                 if ($result['ok'] === 1) {
                     \app\service\GameRecordCacheService::saveSettle('O8', [
-                        'order_no' => $orderNo,
+                        'order_no' => $standaloneOrderNo,
                         'player_id' => $player->id,
-                        'platform_id' => $this->service->platform->id,
+                        'platform_id' => $this->resolvePlatformId($order),
                         'amount' => $settleAmount,  // ✅ 传入"元"（虽然不会被使用，但保持一致）
                         'diff' => $diffAmount,      // ✅ 传入"元"
                         'game_code' => $order['gamecode'] ?? '',
@@ -573,6 +770,8 @@ class O8GameController
                         'balance_before' => $result['old_balance'] ?? 0,
                         'balance_after' => $result['balance'],
                     ]);
+                    // 登记同局映射：后到的下注/派彩归并到本单，不再出第二条
+                    $this->rememberOrderLinks($order, $standaloneOrderNo);
 
                     // ✅ 结算成功后检查是否爆机，如果爆机则更新状态
                     \app\service\WalletService::checkMachineCrashAfterTransaction(
@@ -635,12 +834,19 @@ class O8GameController
                     continue;
                 }
 
-                $refPtxid = $order['refptxid'];
+                $refPtxid = (string)($order['refptxid'] ?? '');
                 $refundAmount = $order['amt'] ?? 0;
                 $refundAmountInCents = (int)round($refundAmount * 100);
 
                 // UGS规范：检查订单是否存在（Lua未返回此错误）
-                $betRecordKey = "game:record:bet:O8:{$refPtxid}";
+                // 归并子单保留自身幂等记录；refptxid 指向同局主单时经映射/数据库反查
+                $cancelOrderNo = $refPtxid;
+                $betRecordKey = $this->existingRecordKey($refPtxid);
+                if ($betRecordKey === null) {
+                    $cancelOrderNo = $this->resolveMergeTarget($order, (int)$player->id, '')
+                        ?? ($refPtxid !== '' ? $refPtxid : (string)($order['ptxid'] ?? ''));
+                    $betRecordKey = $this->existingRecordKey($cancelOrderNo) ?? self::BET_RECORD_PREFIX . $cancelOrderNo;
+                }
                 if (!\support\Redis::exists($betRecordKey)) {
                     $this->logger->warning('O8取消交易失败：交易不存在', ['refptxid' => $refPtxid]);
                     $currentBalance = \app\service\WalletService::getBalance($player->id);
@@ -675,8 +881,8 @@ class O8GameController
 
                 // Lua 原子取消
                 $luaParams = [
-                    'order_no' => $refPtxid,
-                    'platform_id' => $this->service->platform->id,
+                    'order_no' => $cancelOrderNo,
+                    'platform_id' => $this->resolvePlatformId($order),
                     'refund_amount' => $refundAmount,  // ✅ 传入"元"
                     'transaction_type' => TransactionType::CANCEL_REFUND,
                     'original_data' => $order,
@@ -726,14 +932,30 @@ class O8GameController
                 // 保存取消记录到 Redis
                 if ($result['ok'] === 1) {
                     \app\service\GameRecordCacheService::saveCancel('O8', [
-                        'order_no' => $refPtxid,
+                        'order_no' => $cancelOrderNo,
                         'player_id' => $player->id,
-                        'platform_id' => $this->service->platform->id,
-                        'refund_amount' => $refundAmountInCents,  // ✅ 使用"分"
+                        'platform_id' => $this->resolvePlatformId($order),
+                        'refund_amount' => $refundAmount,
                         'original_data' => $order,
                         'balance_before' => $result['old_balance'] ?? 0,
                         'balance_after' => $result['balance'],
                     ]);
+
+                    // 归并子单撤销：主单 bet 同步扣减，避免同局汇总金额虚高
+                    $mergedInto = (string)\support\Redis::hGet($betRecordKey, 'merged_into');
+                    if ($mergedInto !== '') {
+                        $this->mergeBetIntoOrder(
+                            $mergedInto,
+                            (int)$player->id,
+                            -(float)$refundAmount,
+                            (float)$result['balance']
+                        );
+                        $this->logger->info('O8归并子单撤销，主单bet扣减', [
+                            'order_no' => $cancelOrderNo,
+                            'merge_order_no' => $mergedInto,
+                            'refund_amount' => $refundAmount,
+                        ]);
+                    }
                 }
 
                 $return['transactions'][] = [
@@ -753,6 +975,257 @@ class O8GameController
             $this->sendTelegramAlert('O8', '取消交易异常', $e, ['params' => $request->post()]);
             return $this->error(self::API_CODE_DATABASE_ERROR);
         }
+    }
+
+    /**
+     * 解析交易所属平台ID：gamecode 经 GameExtend 映射（下注/结算/取消必须写同一平台，
+     * 否则同局记录分裂到两个平台），映射不到回退 O8 平台本身
+     */
+    private function resolvePlatformId(array $order): int
+    {
+        return (int)(GameExtend::query()
+            ->where('code', (string)($order['gamecode'] ?? ''))
+            ->value('platform_id') ?? $this->service->platform->id);
+    }
+
+    /**
+     * 解析同局归并主单号：refptxid 不为空时查已存在的订单
+     * （交易映射 → 下注记录 → 数据库单号/原始数据关联），找不到返回 null。
+     *
+     * 一局（同一 refptxid 引用链）只允许一条订单：后续下注/派彩按此主单汇总 bet/win/diff。
+     */
+    private function resolveMergeOrder(string $refPtxid, int $playerId): ?string
+    {
+        if ($refPtxid === '') {
+            return null;
+        }
+
+        // 1. 同局交易映射（合并子单/链式引用时写入）
+        $mapped = (string)\support\Redis::get(self::TX_MAP_PREFIX . $refPtxid);
+        if ($mapped !== '') {
+            return $mapped;
+        }
+
+        // 2. 下注记录：refptxid 即主单号，或已并入主单的子交易记录
+        $betKey = self::BET_RECORD_PREFIX . $refPtxid;
+        if (\support\Redis::exists($betKey)) {
+            $mergedInto = (string)\support\Redis::hGet($betKey, 'merged_into');
+            return $mergedInto !== '' ? $mergedInto : $refPtxid;
+        }
+
+        // 3. 数据库兜底：Redis 记录过期后按单号/原始数据关联查询
+        $record = $this->findDbOrder($refPtxid, $playerId);
+        return $record !== null ? (string)$record->order_no : null;
+    }
+
+    /**
+     * 查询数据库中已存在的订单：单号直接匹配，或 original_data/action_data 中任一关联标识匹配
+     */
+    private function findDbOrder(string $refPtxid, int $playerId): ?PlayGameRecord
+    {
+        if ($refPtxid === '') {
+            return null;
+        }
+
+        try {
+            /** @var PlayGameRecord|null $record */
+            $record = PlayGameRecord::query()
+                ->where('player_id', $playerId)
+                ->where(function ($query) use ($refPtxid) {
+                    $query->where('order_no', $refPtxid);
+                    foreach (['original_data', 'action_data'] as $column) {
+                        foreach (self::LINK_FIELDS as $field) {
+                            $query->orWhere("{$column}->{$field}", $refPtxid);
+                        }
+                    }
+                })
+                ->orderByDesc('id')
+                ->first();
+
+            return $record;
+        } catch (\Throwable $e) {
+            $this->logger->warning('O8归并主单数据库查询失败', [
+                'refptxid' => $refPtxid,
+                'player_id' => $playerId,
+                'error' => $e->getMessage(),
+            ]);
+            return null;
+        }
+    }
+
+    /**
+     * 反查本笔交易所属的同局主单：按关联标识优先级逐个尝试
+     * （refptxid → externalroundid → txid → ptxid，跳过自身单号）
+     */
+    private function resolveMergeTarget(array $order, int $playerId, string $selfOrderNo = ''): ?string
+    {
+        foreach (self::LINK_FIELDS as $field) {
+            $id = (string)($order[$field] ?? '');
+            if ($id === '' || $id === $selfOrderNo) {
+                continue;
+            }
+            $found = $this->resolveMergeOrder($id, $playerId);
+            if ($found !== null && $found !== $selfOrderNo) {
+                return $found;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 登记本笔交易全部关联标识 → 主订单号映射（后续交易按任一标识归并到同一条订单）
+     */
+    private function rememberOrderLinks(array $order, string $orderNo): void
+    {
+        foreach (self::LINK_FIELDS as $field) {
+            $this->rememberTxMap((string)($order[$field] ?? ''), $orderNo);
+        }
+    }
+
+    /**
+     * 登记同局交易映射（refptxid / 归并子单 ptxid → 主订单号），供后续交易归并反查
+     */
+    private function rememberTxMap(string $txid, string $orderNo): void
+    {
+        if ($txid === '' || $orderNo === '' || $txid === $orderNo) {
+            return;
+        }
+        \support\Redis::setex(self::TX_MAP_PREFIX . $txid, self::TX_MAP_TTL, $orderNo);
+    }
+
+    /**
+     * 同局下注归并：bet 累加进主单（Redis 与数据库同步汇总），不产生第二条订单。
+     * 金额为负时表示撤销归并（子单取消），主单 bet 同步扣减。
+     *
+     * 主单记录允许在下注/结算两个命名空间（结算先到时可能已建兜底结算单），
+     * 后到的下注直接归并进已有记录，保证一局一条订单。
+     *
+     * @return bool 是否已并入主单（false=主单不存在，调用方回退独立订单）
+     */
+    private function mergeBetIntoOrder(string $orderNo, int $playerId, float $betYuan, ?float $balanceAfterYuan = null): bool
+    {
+        $betCents = (int)round($betYuan * 100);
+        $recordKey = $this->existingRecordKey($orderNo);
+        $redisExists = $recordKey !== null;
+
+        if ($recordKey !== null) {
+            if ($betCents !== 0) {
+                \support\Redis::hIncrBy($recordKey, 'amount', $betCents);
+            }
+            if ($balanceAfterYuan !== null) {
+                \support\Redis::hSet($recordKey, 'balance_after', (int)round($balanceAfterYuan * 100));
+            }
+            \support\Redis::hSet($recordKey, 'status', 'pending');
+            // ⚠️ 入队 score 用原下注时间：合并重入队不得改变单据入库先后顺序
+            $queueScore = (int)\support\Redis::hGet($recordKey, 'bet_time') ?: time();
+            \support\Redis::zAdd('game:sync:queue', $queueScore, $recordKey);
+        }
+
+        // 数据库主单汇总：Redis 在时按汇总绝对值写入（避免重复累加），Redis 过期时在库上累加
+        $record = $this->findDbOrder($orderNo, $playerId);
+        if ($record === null) {
+            return $redisExists;
+        }
+
+        if ($redisExists) {
+            $record->bet = round((int)\support\Redis::hGet($recordKey, 'amount') / 100, 2);
+            if ($balanceAfterYuan !== null) {
+                $record->balance_after = round($balanceAfterYuan, 2);
+            }
+        } else {
+            $record->bet = round((float)$record->bet + $betYuan, 2);
+            $record->diff = round((float)$record->win - (float)$record->bet, 2);
+        }
+        $record->save();
+
+        return true;
+    }
+
+    /**
+     * 查同局主单已有记录的 Redis Key（下注记录优先，其次结算兜底记录），不存在返回 null
+     */
+    private function existingRecordKey(string $orderNo): ?string
+    {
+        if ($orderNo === '') {
+            return null;
+        }
+        $betKey = self::BET_RECORD_PREFIX . $orderNo;
+        if (\support\Redis::exists($betKey)) {
+            return $betKey;
+        }
+        $settleKey = self::SETTLE_RECORD_PREFIX . $orderNo;
+        if (\support\Redis::exists($settleKey)) {
+            return $settleKey;
+        }
+        return null;
+    }
+
+    /**
+     * 同局派彩归并：win 累加进主单、diff = win − bet 汇总（Redis 与数据库同步），不产生第二条订单。
+     *
+     * @return bool 是否已并入主单（false=主单不存在，调用方回退独立结算单）
+     */
+    private function mergeSettleIntoOrder(string $orderNo, int $playerId, float $winYuan, array $order): bool
+    {
+        $merged = \app\service\GameRecordCacheService::saveSettleIntoBet('O8', $orderNo, [
+            'amount' => $winYuan,
+            'settle_type' => 'settle',
+            'is_final' => true,
+            'original_data' => $order,
+        ]);
+
+        $betKey = self::BET_RECORD_PREFIX . $orderNo;
+        if ($merged) {
+            // 数据库主单同步为 Redis 汇总绝对值（已入库时立即生效；SyncWorker 对已结算行不再覆盖）
+            $record = $this->findDbOrder($orderNo, $playerId);
+            if ($record !== null) {
+                $record->win = round((int)\support\Redis::hGet($betKey, 'win') / 100, 2);
+                $record->diff = round((int)\support\Redis::hGet($betKey, 'diff') / 100, 2);
+                $record->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
+                $record->save();
+            }
+            return true;
+        }
+
+        // 下注记录已过期但同局兜底结算记录还在（结算先到场景）：win 累加进该记录
+        $settleKey = self::SETTLE_RECORD_PREFIX . $orderNo;
+        if (\support\Redis::exists($settleKey)) {
+            $winCents = (int)round($winYuan * 100);
+            if ($winCents !== 0) {
+                \support\Redis::hIncrBy($settleKey, 'win', $winCents);
+            }
+            $winTotal = (int)\support\Redis::hGet($settleKey, 'win');
+            $betTotal = (int)\support\Redis::hGet($settleKey, 'amount');
+            \support\Redis::hMSet($settleKey, [
+                'diff' => $winTotal - $betTotal,
+                'settlement_status' => PlayGameRecord::SETTLEMENT_STATUS_SETTLED,
+                'status' => 'pending',
+            ]);
+            $queueScore = (int)\support\Redis::hGet($settleKey, 'bet_time') ?: time();
+            \support\Redis::zAdd('game:sync:queue', $queueScore, $settleKey);
+
+            $record = $this->findDbOrder($orderNo, $playerId);
+            if ($record !== null) {
+                $record->win = round($winTotal / 100, 2);
+                $record->diff = round(($winTotal - $betTotal) / 100, 2);
+                $record->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
+                $record->save();
+            }
+            return true;
+        }
+
+        // Redis 主单已过期：直接在数据库主单上汇总 win/diff
+        $record = $this->findDbOrder($orderNo, $playerId);
+        if ($record === null) {
+            return false;
+        }
+        $win = round((float)$record->win + $winYuan, 2);
+        $record->win = $win;
+        $record->diff = round($win - (float)$record->bet, 2);
+        $record->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
+        $record->save();
+
+        return true;
     }
 
     /**
