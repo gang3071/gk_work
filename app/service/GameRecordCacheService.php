@@ -503,7 +503,10 @@ LUA;
         self::redis()->hMSet($betKey, $updates);
 
         // 重新入队（SyncWorker 按 order_no 更新已有行）
-        self::redis()->zAdd(self::PREFIX_SYNC_QUEUE, time(), $betKey);
+        // ⚠️ score 用原下注时间而非当前时间：合并/结算重入队不得把单据挪到队尾，
+        // 否则先发生的下注单会晚于后发生的结算单入库，展示顺序错乱
+        $queueScore = (int)self::redis()->hGet($betKey, 'bet_time') ?: time();
+        self::redis()->zAdd(self::PREFIX_SYNC_QUEUE, $queueScore, $betKey);
 
         return true;
     }
