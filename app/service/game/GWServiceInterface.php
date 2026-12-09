@@ -11,7 +11,7 @@ use app\model\Player;
 use app\model\PlayerGamePlatform;
 use app\service\PlayerCacheService;
 use app\service\WalletService;
-use app\wallet\controller\game\GKGameController;
+use app\wallet\controller\game\GWGameController;
 use Carbon\Carbon;
 use Exception;
 use support\Cache;
@@ -24,13 +24,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     public $log;
     public $platform;
     public $player;
-
-    public $language = [
-        'zh-CN' => 'cn',
-        'zh-TW' => 'tw',
-        'en' => 'en',
-        'vi' => 'vi'
-    ];
+    public $requestId;
 
     public $path = [
         'getToken' => '/auth/token',
@@ -43,7 +37,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     /**
      * @param Player|null $player
      */
-    public function __construct(Player $player = null)
+    public function __construct(Player $player)
     {
         $this->config = config('game_platform.GW');
         $this->log = Log::channel('gw_server');
@@ -58,7 +52,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
      * @return array|mixed
      * @throws GameException
      */
-    public function doCurl(string $path, array $params = [])
+    public function doCurl(string $path, array $params = [], $method = 'POST')
     {
         $url = $this->config['api_domain'] . $this->path[$path];
 
@@ -67,10 +61,11 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
             'Authorization' => 'Bearer ' . self::getToken()
         ];
 
-        $response = Http::asJson()
-            ->timeout(30)
-            ->withHeaders($headers)
-            ->post($url, $params);
+        if ($method == 'POST') {
+            $response = Http::timeout(30)->withHeaders($headers)->post($url, $params);
+        } else {
+            $response = Http::timeout(30)->withHeaders($headers)->get($url);
+        }
 
         if (! $response->ok()) {
             $this->log->error('接口請求失敗', [
@@ -155,11 +150,6 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         $expiresIn = $result['expiresIn'] ?? 3600;  // 預設 1 小時
         $cacheSeconds = intval($expiresIn) - 300;  // 以防萬一提早 5 分鐘失效
         Cache::set($cacheKey, $result['token'], $cacheSeconds);
-
-        Log::channel('gw_server')->info('成功取得 token', [
-            'token' => $result['token'],
-            'expires_in' => $expiresIn
-        ]);
 
         return $result['token'];
     }
@@ -295,9 +285,9 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         try {
             $result = self::getGameHistories();
 
-            if (! empty($result['data'])) {
-                foreach ($result['data'] as $value) {
-                    $player = Player::withTrashed()->where('uuid', $value['UserName'])->first();
+            if (! empty($result['content']['list'])) {
+                foreach ($result['content']['list'] as $value) {
+                    $player = Player::withTrashed()->where('uuid', $value['username'])->first();
 
                     if (empty($player)) {
                         continue;
@@ -308,14 +298,14 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
                         'parent_player_id' => $player->recommend_id ?? 0,
                         'player_uuid' => $player->uuid,
                         'platform_id' => $this->platform->id,
-                        'game_code' => $value['GameID'],
+                        'game_code' => $value['enname'],
                         'department_id' => $player->department_id,
-                        'bet' => $value['BetAmount'],
-                        'win' => max($value['Payoff'] - $value['BetAmount'], 0),
-                        'diff' => $value['Payoff'] - $value['BetAmount'],
-                        'order_no' => $value['WagersID'],
+                        'bet' => $value['totalBet'],
+                        'win' => $value['winAmount'],
+                        'diff' => $value['winAmount'] - $value['totalBet'],
+                        'order_no' => $value['betId'],
                         'original_data' => json_encode($value),
-                        'platform_action_at' => date('Y-m-d H:i:s', strtotime($value['UpdatedAt']))
+                        'platform_action_at' => date('Y-m-d H:i:s', strtotime($value['createTime']))
                     ];
                 }
             }
@@ -341,49 +331,49 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     public function getGameHistories()
     {
         $params = [
-            'date_start' => Carbon::now()->format('Y/m/d'),
-            'date_end' => Carbon::now()->format('Y/m/d'),
-            'gamekind' => 5,  // 2:直播 3:指定賽事 ID 的直播 5:Slot Game
-            'subgamekind' => '0071',  // 遊戲編號
-            'start_hhmmss' => Carbon::now()->subMinutes(5)->format('H:i:s'),  // 選填
-            'end_hhmmss' => Carbon::now()->format('H:i:s'),  // 選填
-            'lang' => $this->language['zh-CN'],  // 選填
+            'from' => Carbon::now()->format('Y-m-d H:i:s'),
+            'to' => Carbon::now()->format('Y-m-d H:i:s'),
+            'enname' => 'Aries',  // 遊戲代碼，選填
+            'operateId' => $this->config['operateId'],  // 選填
+            'username' => $this->player->uuid,  // 選填
         ];
 
-        return self::doCurl('getGameHistories', $params);
+        return self::doCurl('getGameHistories', $params, 'GET');
     }
 
     /**
      * 解密
-     * @param $data
+     * @param $params
      * @return bool|int
      */
-    public function decrypt($data)
+    public function decrypt($params)
     {
-        if (empty($data['website']) || empty($data['uppername']) || empty($data['username']) || empty($data['key'])) {
-            return $this->error = GKGameController::API_CODE_INVALID_PARAM;
+        $headers = $params['headers'];
+        unset($params['headers']);
+
+        if (empty($params['username']) || empty($headers['X-Wallet-Timestamp']) || empty($headers['X-Wallet-Request-Id']) || empty($headers['X-Wallet-Signature'])) {
+            return $this->error = GWGameController::API_CODE_INVALID_PARAM;
         }
 
-        if ($data['website'] != $this->config['website']) {
-            return $this->error = GKGameController::API_CODE_INVALID_PARAM;
+        $this->requestId = $headers['X-Wallet-Request-Id'];
+        $string = $headers['X-Wallet-Timestamp'] . '\n' . $headers['X-Wallet-Request-Id'] . '\n' . json_encode($params);
+        $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
+
+        if (count($headers['X-Wallet-Signature']) > 1) {
+            // 更換簽名字串時，，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
+            if (! in_array($signature, $headers['X-Wallet-Signature'])) {
+                return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;
+            }
+        } else {
+            if ($signature != $headers['X-Wallet-Signature']) {
+                return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;
+            }
         }
 
-        if ($data['uppername'] != $this->config['uppername']) {
-            return $this->error = GKGameController::API_CODE_INVALID_PARAM;
-        }
-
-        $remitno = $data['remitno'] ?? '';
-        $time = Carbon::now('-04:00')->format('Ymd');  // 美東時間 GMT-4
-        $md5 = md5($data['website'] . $data['username'] . $remitno . $this->config['key'] . $time);
-
-        if (strpos($data['key'], $md5) === false) {
-            return $this->error = GKGameController::API_CODE_DECRYPT_ERROR;
-        }
-
-        $player = PlayerCacheService::getByUuid($data['username']);
+        $player = PlayerCacheService::getByUuid($params['username']);
 
         if (! $player) {
-            return $this->error = GKGameController::API_CODE_PLAYER_NOT_EXIST;
+            return $this->error = GWGameController::API_CODE_PLAYER_NOT_EXIST;
         }
 
         $this->player = $player;
