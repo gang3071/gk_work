@@ -37,7 +37,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
     /**
      * @param Player|null $player
      */
-    public function __construct(Player $player)
+    public function __construct(Player $player = null)
     {
         $this->config = config('game_platform.GW');
         $this->log = Log::channel('gw_server');
@@ -356,10 +356,10 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         }
 
         $this->requestId = $headers['X-Wallet-Request-Id'];
-        $string = $headers['X-Wallet-Timestamp'] . '\n' . $headers['X-Wallet-Request-Id'] . '\n' . json_encode($params);
+        $string = $headers['X-Wallet-Timestamp'] . "\n" . $headers['X-Wallet-Request-Id'] . "\n" . json_encode($params);
         $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
 
-        if (count($headers['X-Wallet-Signature']) > 1) {
+        if (is_array($headers['X-Wallet-Signature'])) {
             // 更換簽名字串時，，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
             if (! in_array($signature, $headers['X-Wallet-Signature'])) {
                 return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;

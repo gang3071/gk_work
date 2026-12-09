@@ -421,7 +421,7 @@ class GWGameController
         ];
 
         $timestamp = time();
-        $string = $timestamp . '\n' . $this->service->requestId . '\n' . json_encode($params);
+        $string = $timestamp . "\n" . $this->service->requestId . "\n" . json_encode($params);
         $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
 
         $headers = [
@@ -449,7 +449,7 @@ class GWGameController
         ];
 
         $timestamp = time();
-        $string = $timestamp . '\n' . $this->service->requestId . '\n' . json_encode($params);
+        $string = $timestamp . "\n" . $this->service->requestId . "\n" . json_encode($params);
         $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
 
         $headers = [
