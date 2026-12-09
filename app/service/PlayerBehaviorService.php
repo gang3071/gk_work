@@ -7,6 +7,7 @@ use app\model\GamePlatform;
 use app\model\GameType;
 use app\model\Machine;
 use app\model\MachineLabel;
+use app\model\Player;
 use app\model\PlayerBehaviorDaily;
 use app\model\PlayerBehaviorSummary;
 use app\model\PlayerGameLog;
@@ -137,7 +138,7 @@ class PlayerBehaviorService
             ->selectRaw('player_login_record.player_id as player_id,
                 player.store_admin_id as store_admin_id,
                 player.department_id as department_id,
-                COUNT(*) as login_cnt,
+                CASE WHEN COUNT(*) > 5 THEN 1 ELSE COUNT(*) END as login_cnt,
                 MAX(player_login_record.created_at) as last_login_at')
             ->groupBy('player_login_record.player_id', 'player.store_admin_id', 'player.department_id')
             ->get();
@@ -352,7 +353,7 @@ class PlayerBehaviorService
             ->get();
 
         if ($baseRows->isEmpty()) {
-            return 0;
+            return self::ensurePlayerSummaries();
         }
 
         [$machineTop, $machineName] = self::buildMachineTop($date30);
@@ -421,7 +422,65 @@ class PlayerBehaviorService
             'player_created_at', 'is_test', 'stat_date', 'updated_at',
         ];
 
-        return self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'], $updateColumns);
+        $affected = self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'], $updateColumns);
+        // 補齊「近 90 天沒有任何 daily 行為」的門店玩家（新戶未入場、長期未活躍）
+        $affected += self::ensurePlayerSummaries();
+
+        return $affected;
+    }
+
+    /**
+     * 補齊「近 90 天沒有 daily 行為」的門店玩家，讓新戶未入場/長期未活躍也能被分群
+     */
+    private static function ensurePlayerSummaries(): int
+    {
+        $today = Carbon::now(self::TZ)->toDateString();
+        $nowString = date('Y-m-d H:i:s');
+        $count = 0;
+
+        Player::query()
+            ->whereNotNull('player.store_admin_id')
+            ->where('player.store_admin_id', '>', 0)
+            ->where('player.is_test', 0)
+            ->whereNotExists(function ($query) {
+                $query->selectRaw('1')
+                    ->from('player_behavior_summary')
+                    ->whereColumn('player_behavior_summary.player_id', 'player.id');
+            })
+            ->select([
+                'player.id',
+                'player.store_admin_id',
+                'player.department_id',
+                'player.player_source',
+                'player.created_at',
+                'player.is_test',
+            ])
+            ->orderBy('player.id')
+            ->chunk(1000, function ($players) use ($today, $nowString, &$count) {
+                $rows = [];
+                foreach ($players as $player) {
+                    $rows[] = [
+                        'player_id' => (int)$player->id,
+                        'store_admin_id' => (int)$player->store_admin_id,
+                        'department_id' => (int)$player->department_id,
+                        'player_source' => (int)$player->player_source,
+                        'player_created_at' => $player->created_at,
+                        'is_test' => (int)$player->is_test,
+                        'stat_date' => $today,
+                        'created_at' => $nowString,
+                        'updated_at' => $nowString,
+                    ];
+                }
+                if ($rows) {
+                    PlayerBehaviorSummary::upsert($rows, ['player_id'], [
+                        'store_admin_id', 'department_id', 'player_source',
+                        'player_created_at', 'is_test', 'stat_date', 'updated_at',
+                    ]);
+                    $count += count($rows);
+                }
+            });
+
+        return $count;
     }
 
     /**
@@ -434,6 +493,7 @@ class PlayerBehaviorService
         $date90 = $now->copy()->subDays(89)->toDateString();
         $nowString = date('Y-m-d H:i:s');
 
+        // 近90天有行為的玩家最後活躍時間
         $lastRows = PlayerBehaviorDaily::query()
             ->where('stat_date', '>=', $date90)
             ->selectRaw('player_id,
@@ -441,97 +501,75 @@ class PlayerBehaviorService
                 MAX(last_machine_at) as last_machine_at,
                 MAX(last_game_at) as last_game_at')
             ->groupBy('player_id')
-            ->get();
-
-        if ($lastRows->isEmpty()) {
-            return 0;
-        }
-
-        $playerIds = $lastRows->pluck('player_id')->all();
-        $summaries = PlayerBehaviorSummary::query()
-            ->whereIn('player_id', $playerIds)
             ->get()
             ->keyBy('player_id');
 
-        $rows = [];
-        foreach ($lastRows as $row) {
-            $playerId = (int)$row->player_id;
-            /** @var PlayerBehaviorSummary|null $summary */
-            $summary = $summaries[$playerId] ?? null;
-            if (!$summary) {
-                continue;
-            }
-
-            $lastActive = null;
-            foreach (['last_login_at', 'last_machine_at', 'last_game_at'] as $column) {
-                if (!empty($row->{$column})) {
-                    $time = Carbon::parse($row->{$column});
-                    if ($lastActive === null || $time->gt($lastActive)) {
-                        $lastActive = $time;
-                    }
-                }
-            }
-
-            $inactiveDays = $lastActive
-                ? (int)floor(abs($today->timestamp - $lastActive->copy()->startOfDay()->timestamp) / 86400)
-                : 9999;
-
-            $tag = 0;
-            if ((int)$summary->is_test === 1) {
-                $tag = -1;
-            } elseif ((int)$summary->login_days_90d >= self::VIP_LOGIN_DAYS && $inactiveDays > self::LOST_DAYS) {
-                $tag = 2;
-            } elseif ((int)$summary->login_days_30d >= self::VIP_LOGIN_DAYS
-                && ((int)$summary->machine_cnt_30d >= self::VIP_ACTION_CNT
-                    || (int)$summary->game_cnt_30d >= self::VIP_ACTION_CNT)) {
-                $tag = 1;
-            } elseif ($inactiveDays >= self::DORMANT_DAYS && $inactiveDays <= self::LOST_DAYS) {
-                $tag = 3;
-            } elseif ($inactiveDays > self::LOST_DAYS) {
-                $tag = 4;
-            } elseif (!empty($summary->player_created_at)
-                && (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at)->startOfDay()->timestamp) / 86400) <= 7
-                && (int)$summary->machine_cnt_30d === 0
-                && (int)$summary->game_cnt_30d === 0) {
-                $tag = 5;
-            }
-
-            $rows[] = [
-                'player_id' => $playerId,
-                'store_admin_id' => (int)$summary->store_admin_id,
-                'department_id' => (int)$summary->department_id,
-                'player_source' => (int)$summary->player_source,
-                'player_created_at' => $summary->player_created_at,
-                'is_test' => (int)$summary->is_test,
-                'last_login_at' => $row->last_login_at,
-                'last_machine_at' => $row->last_machine_at,
-                'last_game_at' => $row->last_game_at,
-                'last_active_at' => $lastActive ? $lastActive->toDateTimeString() : null,
-                'inactive_days' => $inactiveDays,
-                'behavior_tag' => $tag,
-                'updated_at' => $nowString,
-            ];
-        }
-
-        if (empty($rows)) {
-            return 0;
-        }
-
-        // Step3 只更新 Step2 已建立的 summary，避免 upsert 走 INSERT 時缺 NOT NULL 欄位
         $updated = 0;
-        foreach ($rows as $row) {
-            $updated += (int)PlayerBehaviorSummary::query()
-                ->where('player_id', $row['player_id'])
-                ->update([
-                    'last_login_at' => $row['last_login_at'],
-                    'last_machine_at' => $row['last_machine_at'],
-                    'last_game_at' => $row['last_game_at'],
-                    'last_active_at' => $row['last_active_at'],
-                    'inactive_days' => $row['inactive_days'],
-                    'behavior_tag' => $row['behavior_tag'],
-                    'updated_at' => $row['updated_at'],
-                ]);
-        }
+
+        // 處理所有 summary（含近90天沒有 daily 的新戶/長期未活躍）
+        PlayerBehaviorSummary::query()
+            ->orderBy('player_id')
+            ->chunk(500, function ($summaries) use ($lastRows, $today, $nowString, &$updated) {
+                foreach ($summaries as $summary) {
+                    $playerId = (int)$summary->player_id;
+                    $row = $lastRows[$playerId] ?? null;
+
+                    $lastLogin = $row->last_login_at ?? $summary->last_login_at;
+                    $lastMachine = $row->last_machine_at ?? $summary->last_machine_at;
+                    $lastGame = $row->last_game_at ?? $summary->last_game_at;
+
+                    $lastActive = null;
+                    foreach ([$lastLogin, $lastMachine, $lastGame] as $value) {
+                        if (!empty($value)) {
+                            $time = Carbon::parse($value);
+                            if ($lastActive === null || $time->gt($lastActive)) {
+                                $lastActive = $time;
+                            }
+                        }
+                    }
+
+                    if ($lastActive) {
+                        $inactiveDays = (int)floor(abs($today->timestamp - $lastActive->copy()->startOfDay()->timestamp) / 86400);
+                    } else {
+                        // 從未活躍：以註冊日為基準，讓新戶/長期未使用仍能正確分群
+                        $inactiveDays = !empty($summary->player_created_at)
+                            ? (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at)->startOfDay()->timestamp) / 86400)
+                            : 9999;
+                    }
+
+                    $tag = 0;
+                    if ((int)$summary->is_test === 1) {
+                        $tag = -1;
+                    } elseif ((int)$summary->login_days_90d >= self::VIP_LOGIN_DAYS && $inactiveDays > self::LOST_DAYS) {
+                        $tag = 2;
+                    } elseif ((int)$summary->login_days_30d >= self::VIP_LOGIN_DAYS
+                        && ((int)$summary->machine_cnt_30d >= self::VIP_ACTION_CNT
+                            || (int)$summary->game_cnt_30d >= self::VIP_ACTION_CNT)) {
+                        $tag = 1;
+                    } elseif ($inactiveDays >= self::DORMANT_DAYS && $inactiveDays <= self::LOST_DAYS) {
+                        $tag = 3;
+                    } elseif ($inactiveDays > self::LOST_DAYS) {
+                        $tag = 4;
+                    } elseif (!empty($summary->player_created_at)
+                        && (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at)->startOfDay()->timestamp) / 86400) <= 7
+                        && (int)$summary->machine_cnt_30d === 0
+                        && (int)$summary->game_cnt_30d === 0) {
+                        $tag = 5;
+                    }
+
+                    $updated += (int)PlayerBehaviorSummary::query()
+                        ->where('player_id', $playerId)
+                        ->update([
+                            'last_login_at' => $lastLogin,
+                            'last_machine_at' => $lastMachine,
+                            'last_game_at' => $lastGame,
+                            'last_active_at' => $lastActive ? $lastActive->toDateTimeString() : null,
+                            'inactive_days' => $inactiveDays,
+                            'behavior_tag' => $tag,
+                            'updated_at' => $nowString,
+                        ]);
+                }
+            });
 
         return $updated;
     }
