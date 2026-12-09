@@ -458,6 +458,8 @@ class GWGameController
             'X-Wallet-Signature' => $signature
         ];
 
+        $this->log->info('返回紀錄', ['params' => $params, 'headers' => $headers]);
+
         return (new Response($httpCode, $headers, json_encode($params)));
     }
 }

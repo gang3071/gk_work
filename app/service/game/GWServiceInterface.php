@@ -360,7 +360,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         $signature = hash_hmac('sha256', $string, $this->config['key']);
 
         if (is_array($headers['x-wallet-signature'])) {
-            // 更換簽名字串時，，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
+            // 更換簽名字串時，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
             if (! in_array($signature, $headers['x-wallet-signature'])) {
                 return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;
             }
