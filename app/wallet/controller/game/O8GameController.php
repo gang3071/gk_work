@@ -988,9 +988,7 @@ class O8GameController
     }
 
     /**
-     * 解析同局归并主单号：refptxid 不为空时查已存在的订单
-     * （交易映射 → 下注记录 → 数据库单号/原始数据关联），找不到返回 null。
-     *
+     * 解析同局归并主单号（仅 Redis，O(1)）：交易映射 → 下注记录（含 merged_into 子单）。
      * 一局（同一 refptxid 引用链）只允许一条订单：后续下注/派彩按此主单汇总 bet/win/diff。
      */
     private function resolveMergeOrder(string $refPtxid, int $playerId): ?string
@@ -1012,39 +1010,35 @@ class O8GameController
             return $mergedInto !== '' ? $mergedInto : $refPtxid;
         }
 
-        // 3. 数据库兜底：Redis 记录过期后按单号/原始数据关联查询
-        $record = $this->findDbOrder($refPtxid, $playerId);
-        return $record !== null ? (string)$record->order_no : null;
+        return null;
     }
 
     /**
-     * 查询数据库中已存在的订单：单号直接匹配，或 original_data/action_data 中任一关联标识匹配
+     * 按单号查数据库订单（只走 idx_order_no 索引单行查询）。
+     *
+     * ⚠️ 禁止用 original_data/action_data 的 JSON 表达式做关联匹配：
+     * json_unquote(json_extract(...)) 无法走索引，OR 拼串会全表扫描，
+     * 曾把正式库拖垮（慢查询 1.8s/次 × 高频调用）。关联反查一律先走 Redis，
+     * 数据库只承担"按单号更新已入库行"与"单号直接命中的兜底"。
      */
-    private function findDbOrder(string $refPtxid, int $playerId): ?PlayGameRecord
+    private function findDbOrder(string $orderNo, int $playerId): ?PlayGameRecord
     {
-        if ($refPtxid === '') {
+        if ($orderNo === '') {
             return null;
         }
 
         try {
             /** @var PlayGameRecord|null $record */
             $record = PlayGameRecord::query()
+                ->where('order_no', $orderNo)
                 ->where('player_id', $playerId)
-                ->where(function ($query) use ($refPtxid) {
-                    $query->where('order_no', $refPtxid);
-                    foreach (['original_data', 'action_data'] as $column) {
-                        foreach (self::LINK_FIELDS as $field) {
-                            $query->orWhere("{$column}->{$field}", $refPtxid);
-                        }
-                    }
-                })
                 ->orderByDesc('id')
                 ->first();
 
             return $record;
         } catch (\Throwable $e) {
             $this->logger->warning('O8归并主单数据库查询失败', [
-                'refptxid' => $refPtxid,
+                'order_no' => $orderNo,
                 'player_id' => $playerId,
                 'error' => $e->getMessage(),
             ]);
@@ -1053,21 +1047,35 @@ class O8GameController
     }
 
     /**
-     * 反查本笔交易所属的同局主单：按关联标识优先级逐个尝试
-     * （refptxid → externalroundid → txid → ptxid，跳过自身单号）
+     * 反查本笔交易所属的同局主单：
+     * 1) 先按关联标识（refptxid → roundid → externalroundid → betid → txid → ptxid）逐个查 Redis（O(1)）；
+     * 2) 全未命中时，用首个关联标识做一次索引查询兜底（每笔交易最多 1 次 SQL）。
      */
     private function resolveMergeTarget(array $order, int $playerId, string $selfOrderNo = ''): ?string
     {
+        $primaryId = '';
         foreach (self::LINK_FIELDS as $field) {
             $id = (string)($order[$field] ?? '');
             if ($id === '' || $id === $selfOrderNo) {
                 continue;
+            }
+            if ($primaryId === '') {
+                $primaryId = $id;
             }
             $found = $this->resolveMergeOrder($id, $playerId);
             if ($found !== null && $found !== $selfOrderNo) {
                 return $found;
             }
         }
+
+        // Redis 全未命中：单次索引查询兜底（order_no 命中才算，不允许 JSON 匹配）
+        if ($primaryId !== '') {
+            $record = $this->findDbOrder($primaryId, $playerId);
+            if ($record !== null && (string)$record->order_no !== $selfOrderNo) {
+                return (string)$record->order_no;
+            }
+        }
+
         return null;
     }
 
