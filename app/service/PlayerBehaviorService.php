@@ -353,7 +353,9 @@ class PlayerBehaviorService
             ->get();
 
         if ($baseRows->isEmpty()) {
-            return self::ensurePlayerSummaries();
+            $affected = self::ensurePlayerSummaries();
+            self::zeroStaleSummary($today, $nowString);
+            return $affected;
         }
 
         [$machineTop, $machineName] = self::buildMachineTop($date30);
@@ -425,6 +427,8 @@ class PlayerBehaviorService
         $affected = self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'], $updateColumns);
         // 補齊「近 90 天沒有任何 daily 行為」的門店玩家（新戶未入場、長期未活躍）
         $affected += self::ensurePlayerSummaries();
+        // 本次沒有 daily 行為的舊 summary：把近期指標歸零，避免用舊數字分群
+        self::zeroStaleSummary($today, $nowString);
 
         return $affected;
     }
@@ -455,8 +459,7 @@ class PlayerBehaviorService
                 'player.created_at',
                 'player.is_test',
             ])
-            ->orderBy('player.id')
-            ->chunk(1000, function ($players) use ($today, $nowString, &$count) {
+            ->chunkById(1000, function ($players) use ($today, $nowString, &$count) {
                 $rows = [];
                 foreach ($players as $player) {
                     $rows[] = [
@@ -484,6 +487,50 @@ class PlayerBehaviorService
     }
 
     /**
+     * 本次沒有任何 daily 行為的既有 summary，將近 7/30/90 天指標歸零
+     * （last_* 保留給 Step3 計算未活躍；避免舊指標造成錯誤分群）
+     */
+    private static function zeroStaleSummary(string $today, string $nowString): void
+    {
+        PlayerBehaviorSummary::query()
+            ->where(function ($query) use ($today) {
+                $query->where('stat_date', '<', $today)->orWhereNull('stat_date');
+            })
+            ->update([
+                'login_days_7d' => 0,
+                'machine_cnt_7d' => 0,
+                'game_cnt_7d' => 0,
+                'login_days_30d' => 0,
+                'machine_cnt_30d' => 0,
+                'machine_open_30d' => 0,
+                'game_cnt_30d' => 0,
+                'game_bet_30d' => 0,
+                'game_win_30d' => 0,
+                'login_days_90d' => 0,
+                'top_slot_cnt_machine_id' => null,
+                'top_slot_cnt_machine_name' => null,
+                'top_slot_cnt' => 0,
+                'top_slot_amt_machine_id' => null,
+                'top_slot_amt_machine_name' => null,
+                'top_slot_amt' => 0,
+                'top_steel_cnt_machine_id' => null,
+                'top_steel_cnt_machine_name' => null,
+                'top_steel_cnt' => 0,
+                'top_steel_amt_machine_id' => null,
+                'top_steel_amt_machine_name' => null,
+                'top_steel_amt' => 0,
+                'top_cnt_platform_id' => null,
+                'top_cnt_platform_name' => null,
+                'top_cnt_game_cnt' => 0,
+                'top_bet_platform_id' => null,
+                'top_bet_platform_name' => null,
+                'top_bet_amt' => 0,
+                'stat_date' => $today,
+                'updated_at' => $nowString,
+            ]);
+    }
+
+    /**
      * Step3：最後活躍時間 / 未活躍天數 / 分群標籤
      */
     private static function step3(): int
@@ -508,8 +555,8 @@ class PlayerBehaviorService
 
         // 處理所有 summary（含近90天沒有 daily 的新戶/長期未活躍）
         PlayerBehaviorSummary::query()
-            ->orderBy('player_id')
-            ->chunk(500, function ($summaries) use ($lastRows, $today, $nowString, &$updated) {
+            ->chunkById(500, function ($summaries) use ($lastRows, $today, $nowString, &$updated) {
+                $rows = [];
                 foreach ($summaries as $summary) {
                     $playerId = (int)$summary->player_id;
                     $row = $lastRows[$playerId] ?? null;
@@ -557,17 +604,29 @@ class PlayerBehaviorService
                         $tag = 5;
                     }
 
-                    $updated += (int)PlayerBehaviorSummary::query()
-                        ->where('player_id', $playerId)
-                        ->update([
-                            'last_login_at' => $lastLogin,
-                            'last_machine_at' => $lastMachine,
-                            'last_game_at' => $lastGame,
-                            'last_active_at' => $lastActive ? $lastActive->toDateTimeString() : null,
-                            'inactive_days' => $inactiveDays,
-                            'behavior_tag' => $tag,
-                            'updated_at' => $nowString,
-                        ]);
+                    $rows[] = [
+                        'player_id' => $playerId,
+                        'store_admin_id' => (int)$summary->store_admin_id,
+                        'department_id' => (int)$summary->department_id,
+                        'player_source' => (int)$summary->player_source,
+                        'player_created_at' => $summary->player_created_at,
+                        'is_test' => (int)$summary->is_test,
+                        'last_login_at' => $lastLogin,
+                        'last_machine_at' => $lastMachine,
+                        'last_game_at' => $lastGame,
+                        'last_active_at' => $lastActive ? $lastActive->toDateTimeString() : null,
+                        'inactive_days' => $inactiveDays,
+                        'behavior_tag' => $tag,
+                        'updated_at' => $nowString,
+                    ];
+                }
+
+                if ($rows) {
+                    self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'], [
+                        'last_login_at', 'last_machine_at', 'last_game_at',
+                        'last_active_at', 'inactive_days', 'behavior_tag', 'updated_at',
+                    ]);
+                    $updated += count($rows);
                 }
             });
 
