@@ -441,10 +441,8 @@ class O8GameController
                         continue;
                     }
 
-                    // 从 Redis 读取原始下注金额
-                    // 🎯 单位转换：Redis存储的是"分"，转换为"元"
-                    $amountInCents = (int)\support\Redis::hGet($betRecordKey, 'amount');
-                    $originalBetAmount = round($amountInCents / 100, 2);
+                    // 从 Redis 读取原始下注金额（记录存"元"，与兄弟平台口径一致）
+                    $originalBetAmount = (float)\support\Redis::hGet($betRecordKey, 'amount');
 
                     if ($originalBetAmount <= 0) {
                         $this->logger->error('O8取消交易失败：无法读取原始下注金额', [
@@ -713,9 +711,8 @@ class O8GameController
                 $betRecordKey = self::BET_RECORD_PREFIX . $standaloneOrderNo;
                 $originalBetAmount = 0;
                 if (\support\Redis::exists($betRecordKey)) {
-                    // 🎯 单位转换：Redis存储的是"分"，转换为"元"用于计算 diff
-                    $amountInCents = (int)\support\Redis::hGet($betRecordKey, 'amount');
-                    $originalBetAmount = round($amountInCents / 100, 2);
+                    // 记录存"元"，与兄弟平台口径一致
+                    $originalBetAmount = (float)\support\Redis::hGet($betRecordKey, 'amount');
                 }
 
                 // 计算输赢差额（元）
@@ -1103,16 +1100,16 @@ class O8GameController
      */
     private function mergeBetIntoOrder(string $orderNo, int $playerId, float $betYuan, ?float $balanceAfterYuan = null): bool
     {
-        $betCents = (int)round($betYuan * 100);
         $recordKey = $this->existingRecordKey($orderNo);
         $redisExists = $recordKey !== null;
 
         if ($recordKey !== null) {
-            if ($betCents !== 0) {
-                \support\Redis::hIncrBy($recordKey, 'amount', $betCents);
+            // 金额口径与兄弟平台一致（RSGLiveGameRecordHandler 等）：记录存"元"，浮点累加
+            if ($betYuan != 0) {
+                \support\Redis::hIncrByFloat($recordKey, 'amount', $betYuan);
             }
             if ($balanceAfterYuan !== null) {
-                \support\Redis::hSet($recordKey, 'balance_after', (int)round($balanceAfterYuan * 100));
+                \support\Redis::hSet($recordKey, 'balance_after', round($balanceAfterYuan, 2));
             }
             \support\Redis::hSet($recordKey, 'status', 'pending');
             // ⚠️ 入队 score 用原下注时间：合并重入队不得改变单据入库先后顺序
@@ -1127,13 +1124,13 @@ class O8GameController
         }
 
         if ($redisExists) {
-            $record->bet = round((int)\support\Redis::hGet($recordKey, 'amount') / 100, 2);
+            $record->bet = round((float)\support\Redis::hGet($recordKey, 'amount'), 2);
             if ($balanceAfterYuan !== null) {
                 $record->balance_after = round($balanceAfterYuan, 2);
             }
         } else {
-            $record->bet = round((float)$record->bet + $betYuan, 2);
-            $record->diff = round((float)$record->win - (float)$record->bet, 2);
+            $record->bet = bcadd((string)$record->bet, (string)$betYuan, 2);
+            $record->diff = bcsub((string)$record->win, (string)$record->bet, 2);
         }
         $record->save();
 
@@ -1178,8 +1175,8 @@ class O8GameController
             // 数据库主单同步为 Redis 汇总绝对值（已入库时立即生效；SyncWorker 对已结算行不再覆盖）
             $record = $this->findDbOrder($orderNo, $playerId);
             if ($record !== null) {
-                $record->win = round((int)\support\Redis::hGet($betKey, 'win') / 100, 2);
-                $record->diff = round((int)\support\Redis::hGet($betKey, 'diff') / 100, 2);
+                $record->win = round((float)\support\Redis::hGet($betKey, 'win'), 2);
+                $record->diff = round((float)\support\Redis::hGet($betKey, 'diff'), 2);
                 $record->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
                 $record->save();
             }
@@ -1189,14 +1186,15 @@ class O8GameController
         // 下注记录已过期但同局兜底结算记录还在（结算先到场景）：win 累加进该记录
         $settleKey = self::SETTLE_RECORD_PREFIX . $orderNo;
         if (\support\Redis::exists($settleKey)) {
-            $winCents = (int)round($winYuan * 100);
-            if ($winCents !== 0) {
-                \support\Redis::hIncrBy($settleKey, 'win', $winCents);
+            // 金额口径与兄弟平台一致：记录存"元"，浮点累加
+            if ($winYuan != 0) {
+                \support\Redis::hIncrByFloat($settleKey, 'win', $winYuan);
             }
-            $winTotal = (int)\support\Redis::hGet($settleKey, 'win');
-            $betTotal = (int)\support\Redis::hGet($settleKey, 'amount');
+            $winTotal = (float)\support\Redis::hGet($settleKey, 'win');
+            $betTotal = (float)\support\Redis::hGet($settleKey, 'amount');
+            $diffTotal = bcsub((string)$winTotal, (string)$betTotal, 2);
             \support\Redis::hMSet($settleKey, [
-                'diff' => $winTotal - $betTotal,
+                'diff' => $diffTotal,
                 'settlement_status' => PlayGameRecord::SETTLEMENT_STATUS_SETTLED,
                 'status' => 'pending',
             ]);
@@ -1205,8 +1203,8 @@ class O8GameController
 
             $record = $this->findDbOrder($orderNo, $playerId);
             if ($record !== null) {
-                $record->win = round($winTotal / 100, 2);
-                $record->diff = round(($winTotal - $betTotal) / 100, 2);
+                $record->win = round($winTotal, 2);
+                $record->diff = round($diffTotal, 2);
                 $record->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
                 $record->save();
             }
@@ -1218,9 +1216,9 @@ class O8GameController
         if ($record === null) {
             return false;
         }
-        $win = round((float)$record->win + $winYuan, 2);
+        $win = bcadd((string)$record->win, (string)$winYuan, 2);
         $record->win = $win;
-        $record->diff = round($win - (float)$record->bet, 2);
+        $record->diff = bcsub($win, (string)$record->bet, 2);
         $record->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
         $record->save();
 

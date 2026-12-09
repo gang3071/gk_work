@@ -288,10 +288,10 @@ LUA;
     }
 
     /**
-     * 派彩合并进下注记录（AS 一局多笔派彩场景：一笔下注只产一条订单）
+     * 派彩合并进下注记录（同局多笔派彩场景：一笔下注只产一条订单）
      *
      * 本笔派彩的 win 累加到该局下注记录，不产生独立结算单；
-     * is_final=true（回合最后一笔，即 completed=true）时按 win-bet 计算 diff 并标记已结算。
+     * is_final=true（回合最后一笔）时按 win-bet 计算 diff 并标记已结算。
      * SyncWorker 按 order_no 更新已有行（settlement_status=1 时写 win/diff/结算状态）。
      *
      * @param string $platform 平台代码
@@ -306,10 +306,10 @@ LUA;
             return false;
         }
 
-        // 单位：元 → 分（记录字段一律存分）
-        $winInCents = (int)round((float)($data['amount'] ?? 0) * 100);
-        if ($winInCents > 0) {
-            self::redis()->hIncrBy($betKey, 'win', $winInCents);
+        // 金额口径与兄弟平台一致（RSGLiveGameRecordHandler 等）：记录存"元"，浮点累加
+        $win = (float)($data['amount'] ?? 0);
+        if ($win != 0) {
+            self::redis()->hIncrByFloat($betKey, 'win', $win);
         }
 
         $updates = [
@@ -317,10 +317,10 @@ LUA;
             'status' => 'pending',  // 重新标记待同步
         ];
         if (!empty($data['is_final'])) {
-            $betInCents = (int)self::redis()->hGet($betKey, 'amount');
-            $winTotal = (int)self::redis()->hGet($betKey, 'win');
+            $bet = (float)self::redis()->hGet($betKey, 'amount');
+            $winTotal = (float)self::redis()->hGet($betKey, 'win');
             $updates = array_merge($updates, [
-                'diff' => $winTotal - $betInCents,
+                'diff' => bcsub((string)$winTotal, (string)$bet, 2),
                 'settlement_status' => 1,
                 'settle_type' => $data['settle_type'] ?? 'settle',
                 'settle_time' => time(),
