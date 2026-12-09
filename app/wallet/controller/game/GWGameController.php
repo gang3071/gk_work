@@ -68,7 +68,7 @@ class GWGameController
         try {
             $params = $request->post();
             $params['headers'] = $request->header();
-            $this->log->info('餘額查詢', ['params' => $params, 'headers' => $params['headers']]);
+            $this->log->info('餘額查詢', ['params' => $params]);
 
             $this->service->decrypt($params);
 
@@ -99,7 +99,7 @@ class GWGameController
         try {
             $params = $request->post();
             $params['headers'] = $request->header();
-            $this->log->info('下注', ['params' => $params, 'headers' => $params['headers']]);
+            $this->log->info('下注', ['params' => $params]);
             $this->service->decrypt($params);
 
             if ($this->service->error) {
@@ -207,7 +207,7 @@ class GWGameController
         try {
             $params = $request->post();
             $params['headers'] = $request->header();
-            $this->log->info('結算', ['params' => $params, 'headers' => $params['headers']]);
+            $this->log->info('結算', ['params' => $params]);
             $this->service->decrypt($params);
 
             if ($this->service->error) {
@@ -315,7 +315,7 @@ class GWGameController
         try {
             $params = $request->post();
             $params['headers'] = $request->header();
-            $this->log->info('取消下注', ['params' => $params, 'headers' => $params['headers']]);
+            $this->log->info('取消下注', ['params' => $params]);
             $this->service->decrypt($params);
 
             if ($this->service->error) {
@@ -422,7 +422,7 @@ class GWGameController
 
         $timestamp = time();
         $string = $timestamp . "\n" . $this->service->requestId . "\n" . json_encode($params);
-        $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
+        $signature = hash_hmac('sha256', $string, $this->config['key']);
 
         $headers = [
             'Content-Type' => 'application/json',
@@ -450,7 +450,7 @@ class GWGameController
 
         $timestamp = time();
         $string = $timestamp . "\n" . $this->service->requestId . "\n" . json_encode($params);
-        $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
+        $signature = hash_hmac('sha256', $string, $this->config['key']);
 
         $headers = [
             'Content-Type' => 'application/json',

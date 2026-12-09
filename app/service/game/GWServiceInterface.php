@@ -357,7 +357,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
 
         $this->requestId = $headers['X-Wallet-Request-Id'];
         $string = $headers['X-Wallet-Timestamp'] . "\n" . $headers['X-Wallet-Request-Id'] . "\n" . json_encode($params);
-        $signature = hash_hmac('sha256', $string, $this->config['GW_KEY']);
+        $signature = hash_hmac('sha256', $string, $this->config['key']);
 
         if (is_array($headers['X-Wallet-Signature'])) {
             // 更換簽名字串時，，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
