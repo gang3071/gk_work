@@ -27,6 +27,7 @@ use process\MachineKeepOutPlayer;
 use process\MediaClear;
 use process\NationalPromoterRebate;
 use process\OnlinePlayerPushWorker;
+use process\PlayerBehaviorDailyJob;
 use process\ProfitSettlement;
 use process\RechargeRemind;
 use process\ReconciliationTask;
@@ -52,6 +53,9 @@ return [
     ],
     'ReverseWater' => [
         'handler' => ReverseWater::class
+    ],
+    'PlayerBehaviorDailyJob' => [
+        'handler' => PlayerBehaviorDailyJob::class
     ],
     'ChannelSettlement' => [
         'handler' => ChannelSettlement::class
