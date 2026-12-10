@@ -16,6 +16,7 @@ use app\model\PlayerMachineDaily;
 use app\model\PlayerPlatformDaily;
 use app\model\PlayGameRecord;
 use Carbon\Carbon;
+use support\Db;
 use support\Log;
 use support\Redis;
 
@@ -53,7 +54,7 @@ class PlayerBehaviorService
      *
      * @param string|null $targetDate 可傳入補跑日期（Y-m-d），預設昨天
      */
-    public static function run(?string $targetDate = null): void
+    public static function run(?string $targetDate = null, bool $withAggregation = true): void
     {
         $redis = Redis::connection('queue');
         if (!$redis->set(self::LOCK_KEY, 1, 'NX', 'EX', 3600)) {
@@ -66,9 +67,12 @@ class PlayerBehaviorService
             $targetDate = $targetDate ?: Carbon::now(self::TZ)->subDay()->toDateString();
 
             self::runStep(1, $targetDate, fn() => self::step1($targetDate));
-            self::runStep(2, $targetDate, fn() => self::step2());
-            self::runStep(3, $targetDate, fn() => self::step3());
-            self::runStep(4, $targetDate, fn() => self::step4());
+            // 補跑歷史時可只寫明細、略過彙總，最後再統一跑一次 Step2/3/4（見 backfill_player_behavior.php）
+            if ($withAggregation) {
+                self::runStep(2, $targetDate, fn() => self::step2());
+                self::runStep(3, $targetDate, fn() => self::step3());
+                self::runStep(4, $targetDate, fn() => self::step4());
+            }
 
             Log::channel('default')->info('[PlayerBehavior] 完成', ['date' => $targetDate]);
         } catch (\Throwable $e) {
@@ -238,12 +242,13 @@ class PlayerBehaviorService
         }
 
         // 1d. 電子遊戲（日統計）
+        // 口徑：只算「已結算」下注
         $gameRows = PlayGameRecord::query()
             ->join('player', 'player.id', '=', 'play_game_record.player_id')
             ->where('play_game_record.created_at', '>=', $start)
             ->where('play_game_record.created_at', '<', $end)
             ->where('play_game_record.type', PlayGameRecord::TYPE_BET)
-            ->where('play_game_record.settlement_status', '!=', PlayGameRecord::SETTLEMENT_STATUS_CANCELLED)
+            ->where('play_game_record.settlement_status', PlayGameRecord::SETTLEMENT_STATUS_SETTLED)
             ->whereNull('player.deleted_at')
             ->where('player.is_test', 0)
             ->selectRaw('play_game_record.player_id as player_id,
@@ -276,13 +281,13 @@ class PlayerBehaviorService
                 ['game_cnt', 'game_bet_amt', 'game_win_amt', 'last_game_at', 'updated_at']);
         }
 
-        // 1e. 廠商明細
+        // 1e. 廠商明細（只算已結算下注）
         $platformRows = PlayGameRecord::query()
             ->join('player', 'player.id', '=', 'play_game_record.player_id')
             ->where('play_game_record.created_at', '>=', $start)
             ->where('play_game_record.created_at', '<', $end)
             ->where('play_game_record.type', PlayGameRecord::TYPE_BET)
-            ->where('play_game_record.settlement_status', '!=', PlayGameRecord::SETTLEMENT_STATUS_CANCELLED)
+            ->where('play_game_record.settlement_status', PlayGameRecord::SETTLEMENT_STATUS_SETTLED)
             ->whereNull('player.deleted_at')
             ->where('player.is_test', 0)
             ->selectRaw('play_game_record.player_id as player_id,
@@ -354,6 +359,7 @@ class PlayerBehaviorService
 
         if ($baseRows->isEmpty()) {
             $affected = self::ensurePlayerSummaries();
+            self::syncPlayerMeta();
             self::zeroStaleSummary($today, $nowString);
             return $affected;
         }
@@ -427,6 +433,8 @@ class PlayerBehaviorService
         $affected = self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'], $updateColumns);
         // 補齊「近 90 天沒有任何 daily 行為」的門店玩家（新戶未入場、長期未活躍）
         $affected += self::ensurePlayerSummaries();
+        // 同步玩家基本屬性（轉店、來源變更）並清除已刪除玩家
+        self::syncPlayerMeta();
         // 本次沒有 daily 行為的舊 summary：把近期指標歸零，避免用舊數字分群
         self::zeroStaleSummary($today, $nowString);
 
@@ -443,14 +451,10 @@ class PlayerBehaviorService
         $count = 0;
 
         Player::query()
-            ->whereNotNull('player.store_admin_id')
+            ->leftJoin('player_behavior_summary', 'player_behavior_summary.player_id', '=', 'player.id')
+            ->whereNull('player_behavior_summary.player_id')
             ->where('player.store_admin_id', '>', 0)
             ->where('player.is_test', 0)
-            ->whereNotExists(function ($query) {
-                $query->selectRaw('1')
-                    ->from('player_behavior_summary')
-                    ->whereColumn('player_behavior_summary.player_id', 'player.id');
-            })
             ->select([
                 'player.id',
                 'player.store_admin_id',
@@ -475,15 +479,49 @@ class PlayerBehaviorService
                     ];
                 }
                 if ($rows) {
-                    PlayerBehaviorSummary::upsert($rows, ['player_id'], [
+                    $count += self::upsert(PlayerBehaviorSummary::class, $rows, ['player_id'], [
                         'store_admin_id', 'department_id', 'player_source',
                         'player_created_at', 'is_test', 'stat_date', 'updated_at',
                     ]);
-                    $count += count($rows);
                 }
             });
 
         return $count;
+    }
+
+    /**
+     * 同步玩家基本屬性（處理轉店、來源變更）並清除已刪除／測試玩家的 summary
+     */
+    private static function syncPlayerMeta(): int
+    {
+        $nowString = date('Y-m-d H:i:s');
+
+        // 同步 store_admin_id / department_id / player_source / 註冊時間
+        $updated = Db::table('player_behavior_summary')
+            ->join('player', 'player.id', '=', 'player_behavior_summary.player_id')
+            ->whereNull('player.deleted_at')
+            ->where('player.is_test', 0)
+            ->update([
+                'player_behavior_summary.store_admin_id' => Db::raw('player.store_admin_id'),
+                'player_behavior_summary.department_id' => Db::raw('player.department_id'),
+                'player_behavior_summary.player_source' => Db::raw('player.player_source'),
+                'player_behavior_summary.player_created_at' => Db::raw('player.created_at'),
+                'player_behavior_summary.is_test' => Db::raw('player.is_test'),
+                'player_behavior_summary.updated_at' => $nowString,
+            ]);
+
+        // 清除已刪除／轉為測試帳號的玩家 summary（用 Eloquent，delete 不碰時間戳、無歧義問題）
+        $deleted = PlayerBehaviorSummary::query()
+            ->whereNotExists(function ($query) {
+                $query->selectRaw('1')
+                    ->from('player')
+                    ->whereColumn('player.id', 'player_behavior_summary.player_id')
+                    ->whereNull('player.deleted_at')
+                    ->where('player.is_test', 0);
+            })
+            ->delete();
+
+        return (int)$updated + (int)$deleted;
     }
 
     /**
@@ -568,7 +606,7 @@ class PlayerBehaviorService
                     $lastActive = null;
                     foreach ([$lastLogin, $lastMachine, $lastGame] as $value) {
                         if (!empty($value)) {
-                            $time = Carbon::parse($value);
+                            $time = Carbon::parse($value, self::TZ);
                             if ($lastActive === null || $time->gt($lastActive)) {
                                 $lastActive = $time;
                             }
@@ -580,7 +618,7 @@ class PlayerBehaviorService
                     } else {
                         // 從未活躍：以註冊日為基準，讓新戶/長期未使用仍能正確分群
                         $inactiveDays = !empty($summary->player_created_at)
-                            ? (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at)->startOfDay()->timestamp) / 86400)
+                            ? (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at, self::TZ)->startOfDay()->timestamp) / 86400)
                             : 9999;
                     }
 
@@ -598,7 +636,7 @@ class PlayerBehaviorService
                     } elseif ($inactiveDays > self::LOST_DAYS) {
                         $tag = 4;
                     } elseif (!empty($summary->player_created_at)
-                        && (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at)->startOfDay()->timestamp) / 86400) <= 7
+                        && (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at, self::TZ)->startOfDay()->timestamp) / 86400) <= 7
                         && (int)$summary->machine_cnt_30d === 0
                         && (int)$summary->game_cnt_30d === 0) {
                         $tag = 5;
@@ -677,29 +715,33 @@ class PlayerBehaviorService
      */
     private static function buildMachineTop(string $date30): array
     {
-        $rows = PlayerMachineDaily::query()
-            ->where('stat_date', '>=', $date30)
-            ->whereIn('machine_type', [GameType::TYPE_SLOT, GameType::TYPE_STEEL_BALL])
-            ->selectRaw('player_id, machine_id, machine_type, SUM(use_cnt) as cnt, SUM(open_amt) as amt')
-            ->groupBy('player_id', 'machine_id', 'machine_type')
-            ->get();
+        // 用視窗函數直接在 DB 取每個玩家每種機型的「次數 TOP1」與「金額 TOP1」，
+        // 避免把近 30 天全量明細載入 PHP 記憶體；並列時取 machine_id 較小者。
+        $rows = Db::select(
+            "SELECT player_id, machine_id, machine_type, cnt, amt, cnt_rn, amt_rn FROM (
+                SELECT player_id, machine_id, machine_type,
+                       SUM(use_cnt) AS cnt,
+                       SUM(open_amt) AS amt,
+                       ROW_NUMBER() OVER (PARTITION BY player_id, machine_type ORDER BY SUM(use_cnt) DESC, machine_id ASC) AS cnt_rn,
+                       ROW_NUMBER() OVER (PARTITION BY player_id, machine_type ORDER BY SUM(open_amt) DESC, machine_id ASC) AS amt_rn
+                FROM player_machine_daily
+                WHERE stat_date >= ? AND machine_type IN (?, ?)
+                GROUP BY player_id, machine_id, machine_type
+            ) t
+            WHERE t.cnt_rn = 1 OR t.amt_rn = 1",
+            [$date30, GameType::TYPE_SLOT, GameType::TYPE_STEEL_BALL]
+        );
 
         $top = [];
         foreach ($rows as $row) {
             $playerId = (int)$row->player_id;
             $type = (int)$row->machine_type;
             $machineId = (int)$row->machine_id;
-            $cnt = (int)$row->cnt;
-            $amt = (float)$row->amt;
-
-            $curCnt = $top[$playerId][$type]['cnt'] ?? null;
-            if ($curCnt === null || $cnt > $curCnt[1] || ($cnt === $curCnt[1] && $machineId < $curCnt[0])) {
-                $top[$playerId][$type]['cnt'] = [$machineId, $cnt];
+            if ((int)$row->cnt_rn === 1) {
+                $top[$playerId][$type]['cnt'] = [$machineId, (int)$row->cnt];
             }
-
-            $curAmt = $top[$playerId][$type]['amt'] ?? null;
-            if ($curAmt === null || $amt > $curAmt[1] || ($amt === $curAmt[1] && $machineId < $curAmt[0])) {
-                $top[$playerId][$type]['amt'] = [$machineId, $amt];
+            if ((int)$row->amt_rn === 1) {
+                $top[$playerId][$type]['amt'] = [$machineId, (float)$row->amt];
             }
         }
 
@@ -715,7 +757,8 @@ class PlayerBehaviorService
 
         $machineName = [];
         if (!empty($machineIds)) {
-            $machines = Machine::query()->whereIn('id', $machineIds)->get(['id', 'label_id', 'code']);
+            // withTrashed：機台被刪除後，歷史偏好仍要能解析出機台名稱
+            $machines = Machine::query()->withTrashed()->whereIn('id', $machineIds)->get(['id', 'label_id', 'code']);
             $labelIds = $machines->pluck('label_id')->filter()->unique()->values()->all();
             $labels = !empty($labelIds)
                 ? MachineLabel::query()->whereIn('id', $labelIds)->pluck('name', 'id')->all()
@@ -740,27 +783,30 @@ class PlayerBehaviorService
      */
     private static function buildPlatformTop(string $date30): array
     {
-        $rows = PlayerPlatformDaily::query()
-            ->where('stat_date', '>=', $date30)
-            ->selectRaw('player_id, platform_id, SUM(game_cnt) as cnt, SUM(bet_amt) as amt')
-            ->groupBy('player_id', 'platform_id')
-            ->get();
+        // 用視窗函數直接在 DB 取每個玩家的「局數 TOP1」與「押注金額 TOP1」
+        $rows = Db::select(
+            "SELECT player_id, platform_id, cnt, amt, cnt_rn, amt_rn FROM (
+                SELECT player_id, platform_id,
+                       SUM(game_cnt) AS cnt,
+                       SUM(bet_amt) AS amt,
+                       ROW_NUMBER() OVER (PARTITION BY player_id ORDER BY SUM(game_cnt) DESC, platform_id ASC) AS cnt_rn,
+                       ROW_NUMBER() OVER (PARTITION BY player_id ORDER BY SUM(bet_amt) DESC, platform_id ASC) AS amt_rn
+                FROM player_platform_daily
+                WHERE stat_date >= ?
+                GROUP BY player_id, platform_id
+            ) t
+            WHERE t.cnt_rn = 1 OR t.amt_rn = 1",
+            [$date30]
+        );
 
         $top = [];
         foreach ($rows as $row) {
             $playerId = (int)$row->player_id;
-            $platformId = (int)$row->platform_id;
-            $cnt = (int)$row->cnt;
-            $amt = (float)$row->amt;
-
-            $curCnt = $top[$playerId]['cnt'] ?? null;
-            if ($curCnt === null || $cnt > $curCnt[1] || ($cnt === $curCnt[1] && $platformId < $curCnt[0])) {
-                $top[$playerId]['cnt'] = [$platformId, $cnt];
+            if ((int)$row->cnt_rn === 1) {
+                $top[$playerId]['cnt'] = [(int)$row->platform_id, (int)$row->cnt];
             }
-
-            $curAmt = $top[$playerId]['amt'] ?? null;
-            if ($curAmt === null || $amt > $curAmt[1] || ($amt === $curAmt[1] && $platformId < $curAmt[0])) {
-                $top[$playerId]['amt'] = [$platformId, $amt];
+            if ((int)$row->amt_rn === 1) {
+                $top[$playerId]['amt'] = [(int)$row->platform_id, (float)$row->amt];
             }
         }
 

@@ -47,11 +47,20 @@ while ($cursor->lte($last)) {
     $date = $cursor->toDateString();
     echo "[{$date}] ";
     $t0 = microtime(true);
-    PlayerBehaviorService::run($date);
+    // 逐日只跑 Step1（寫明細），避免 90 天每天都重複重算彙總
+    PlayerBehaviorService::run($date, false);
     printf("done (%.1fs)\n", microtime(true) - $t0);
     $days++;
     $cursor->addDay();
 }
+
+echo str_repeat('=', 50) . "\n";
+echo "逐日寫入完成，共 {$days} 天；開始重算彙總與分群...\n";
+
+$t0 = microtime(true);
+// 最後統一跑一次 Step2/3/4（會連同昨天一起補上）
+PlayerBehaviorService::run(null, true);
+printf("彙總完成 (%.1fs)\n", microtime(true) - $t0);
 
 echo str_repeat('=', 50) . "\n";
 echo "完成，共 {$days} 天\n";
