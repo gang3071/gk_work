@@ -227,7 +227,7 @@ class PPGameController
 
             $reference = (string)$params['reference'];
             $amount = round((float)$params['amount'], 2);
-            // 注单单号 = 局号（同 AS 范式：一局一单，派彩按单号合并进下注单）
+            // 订单聚合键 = 局号（同 AS 范式：一局一单，派彩按单号合并进下注单）
             $orderNo = (string)$params['roundId'];
 
             // 幂等：同 reference 重复下注只创建一个交易，重试返回实际余额（3.6）
@@ -236,7 +236,10 @@ class PPGameController
             }
 
             $luaParams = [
-                'order_no' => $orderNo,
+                // ⚠️ 资金幂等键 = reference（每笔下注唯一）：
+                // 同局多笔下注（不同 reference）各自扣款；同 reference 重试由 Lua 记录永久拦截。
+                // 不能用局号做资金键——同局第二注会被误判 duplicate_order 而漏扣（PP 多注验收暴露）
+                'order_no' => $reference,
                 'platform_id' => $this->platformId(),
                 'amount' => $amount,
                 'game_code' => (string)$params['gameId'],
@@ -268,16 +271,8 @@ class PPGameController
             // （AS 的 refund 自带 roundId 直接用；PP 没有，用映射替代）
             Redis::connection()->setex('pp:bet:ref:' . $reference, self::TX_TTL, $orderNo);
 
-            GameRecordCacheService::saveBet(self::PLATFORM, [
-                'order_no' => $orderNo,
-                'player_id' => $player->id,
-                'platform_id' => $this->platformId(),
-                'amount' => $amount,
-                'game_code' => (string)$params['gameId'],
-                'original_data' => $params,
-                'balance_before' => $result['old_balance'] ?? 0,
-                'balance_after' => $result['balance'],
-            ]);
+            // 归并进局单（一局一单，bet 累加）；reference 子单只作资金幂等凭证、不入同步队列
+            $this->mergeBetIntoRound($orderNo, $reference, $player, $amount, $params, $result);
             WalletService::checkMachineCrashAfterTransaction($player->id, (float)$result['balance'], $result['old_balance'] ?? null);
             logGameInteraction(self::PLATFORM, 'bet', $params, ['result' => $result]);
 
@@ -565,18 +560,24 @@ class PPGameController
                 return $this->refundResponse($existingTx);
             }
 
-            // 退款额：amount 参数优先，缺省退原注全额（下注记录 amount 即原注）
+            // 多注局逐笔退：原注记录在 reference 子单（局单是汇总值）；旧单（改造前）无子单回退局单
+            $childKey = 'game:record:bet:' . self::PLATFORM . ':' . $reference;
+            $hasChild = (bool)Redis::connection()->exists($childKey);
+            $moneyOrderNo = $hasChild ? $reference : $orderNo;
+
+            // 退款额：amount 参数优先，缺省退原注全额（该 reference 对应的那笔注）
             if (isset($params['amount']) && $params['amount'] !== '' && is_numeric($params['amount']) && (float)$params['amount'] > 0) {
                 $refundAmount = round((float)$params['amount'], 2);
             } else {
-                $refundAmount = round((float)getBetAmountWithFallback(self::PLATFORM, $orderNo, $player->id, $this->platformId(), $this->logger), 2);
+                $refundAmount = round((float)getBetAmountWithFallback(self::PLATFORM, $moneyOrderNo, $player->id, $this->platformId(), $this->logger), 2);
             }
             if ($refundAmount <= 0) {
                 return $this->refundResponse($this->transactionId('refund', $reference));
             }
 
             $luaParams = [
-                'order_no' => $orderNo,
+                // 资金幂等键 = 该注的子单：多注局逐笔退互不干扰（用局号会把第二笔退判成重复取消）
+                'order_no' => $moneyOrderNo,
                 'platform_id' => $this->platformId(),
                 'refund_amount' => $refundAmount,
                 'transaction_type' => TransactionType::CANCEL_REFUND,
@@ -600,16 +601,8 @@ class PPGameController
                 return $this->ppResponse([], 100, 'Internal error');
             }
 
-            GameRecordCacheService::saveCancel(self::PLATFORM, [
-                'order_no' => $orderNo,
-                'player_id' => $player->id,
-                'platform_id' => $this->platformId(),
-                'refund_amount' => $refundAmount,
-                'cancel_type' => 'refund',
-                'original_data' => $params,
-                'balance_before' => $result['old_balance'] ?? 0,
-                'balance_after' => $result['balance'],
-            ]);
+            // 局单 bet 反向扣减（多注局局部退款不整单作废）；全额退完才收口取消
+            $this->reverseBetFromRound($orderNo, $player, $refundAmount, $params, $result);
             WalletService::checkMachineCrashAfterTransaction($player->id, (float)$result['balance'], $result['old_balance'] ?? null);
             logGameInteraction(self::PLATFORM, 'refund', $params, ['result' => $result]);
 
@@ -969,9 +962,125 @@ class PPGameController
     }
 
     /**
+     * 同局下注归并进局单（一局一单）：
+     * - 首注：从 reference 子单拷建局单（保留 Lua 写入的分口径字段）并入队
+     * - 追加注：bet 累加进局单，重新入队保持原下注时间做 score（先注先入库）
+     * - 局单已入库时按汇总绝对值直写数据库（SyncWorker 结算更新只写 win/diff 不修 bet）
+     *
+     * 子单（game:record:bet:PP:{reference}）仅作资金幂等凭证：Lua 不入队、不同步，
+     * 打 merged_into 标供反查，一局只产生一条订单。
+     */
+    private function mergeBetIntoRound(string $roundId, string $reference, Player $player, float $amountYuan, array $params, array $result): void
+    {
+        $redis = Redis::connection();
+        $roundKey = 'game:record:bet:' . self::PLATFORM . ':' . $roundId;
+        $childKey = 'game:record:bet:' . self::PLATFORM . ':' . $reference;
+        $amountCents = (int)round($amountYuan * 100);
+
+        if ($redis->exists($roundKey)) {
+            // 追加下注：bet 累加进局单
+            if ($amountCents !== 0) {
+                $redis->hIncrBy($roundKey, 'amount', $amountCents);
+            }
+            $redis->hSet($roundKey, 'balance_after', (int)round(((float)($result['balance'] ?? 0)) * 100));
+            $redis->hSet($roundKey, 'status', 'pending');
+            // ⚠️ 入队 score 用原下注时间：重入队不得改变单据入库先后顺序
+            $queueScore = (int)$redis->hGet($roundKey, 'bet_time') ?: time();
+            $redis->zAdd('game:sync:queue', $queueScore, $roundKey);
+            $this->logger->info('PP同局下注归并进局单', [
+                'round_id' => $roundId,
+                'reference' => $reference,
+                'bet' => $amountYuan,
+            ]);
+        } else {
+            // 首注：子单拷建局单（saveBet 为追加式，须先建记录）
+            $child = $redis->hGetAll($childKey);
+            if (!empty($child)) {
+                $child['order_no'] = $roundId;
+                $redis->hMSet($roundKey, $child);
+            }
+            GameRecordCacheService::saveBet(self::PLATFORM, [
+                'order_no' => $roundId,
+                'player_id' => $player->id,
+                'platform_id' => $this->platformId(),
+                'amount' => $amountYuan,
+                'game_code' => (string)$params['gameId'],
+                'original_data' => $params,
+                'balance_before' => $result['old_balance'] ?? 0,
+                'balance_after' => $result['balance'],
+            ]);
+        }
+
+        $redis->hSet($childKey, 'merged_into', $roundId);
+        $this->syncRoundBetToDb($roundId);
+    }
+
+    /**
+     * 退款反向归并：局单 bet 扣减本笔退款额（多注局局部退款不整单作废），
+     * 全额退完才按整单取消收口。
+     */
+    private function reverseBetFromRound(string $roundId, Player $player, float $amountYuan, array $params, array $result): void
+    {
+        $redis = Redis::connection();
+        $roundKey = 'game:record:bet:' . self::PLATFORM . ':' . $roundId;
+        if (!$redis->exists($roundKey)) {
+            return;
+        }
+
+        $refundCents = (int)round($amountYuan * 100);
+        if ($refundCents !== 0) {
+            $redis->hIncrBy($roundKey, 'amount', -$refundCents);
+        }
+        $remain = (int)$redis->hGet($roundKey, 'amount');
+        if ($remain <= 0) {
+            // 整单已全额退回：收口取消（原 saveCancel 语义）
+            GameRecordCacheService::saveCancel(self::PLATFORM, [
+                'order_no' => $roundId,
+                'player_id' => $player->id,
+                'platform_id' => $this->platformId(),
+                'refund_amount' => $amountYuan,
+                'cancel_type' => 'refund',
+                'original_data' => $params,
+                'balance_before' => $result['old_balance'] ?? 0,
+                'balance_after' => $result['balance'],
+            ]);
+            return;
+        }
+
+        $redis->hSet($roundKey, 'status', 'pending');
+        $queueScore = (int)$redis->hGet($roundKey, 'bet_time') ?: time();
+        $redis->zAdd('game:sync:queue', $queueScore, $roundKey);
+        $this->syncRoundBetToDb($roundId);
+        $this->logger->info('PP退款反向归并局单', [
+            'round_id' => $roundId,
+            'refund' => $amountYuan,
+            'remain_bet' => $remain / 100,
+        ]);
+    }
+
+    /** 局单已入库时按汇总绝对值同步 bet（元）到数据库，防止行停在首注金额 */
+    private function syncRoundBetToDb(string $roundId): void
+    {
+        try {
+            $record = PlayGameRecord::query()->where('order_no', $roundId)->orderByDesc('id')->first();
+            if (!$record) {
+                return;
+            }
+            $betCents = (int)Redis::connection()->hGet('game:record:bet:' . self::PLATFORM . ':' . $roundId, 'amount');
+            $record->bet = round($betCents / 100, 2);
+            $record->save();
+        } catch (\Throwable $e) {
+            $this->logger->warning('PP局单 bet 同步数据库失败', [
+                'round_id' => $roundId,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
+    /**
      * 解析原下注的注单单号（一局一单后单号 = 局号）：
      * PP 的 Refund 只带原下注 reference（3.11），经下注时写入的映射 pp:bet:ref:{reference} 反查；
-     * 映射缺失时兼容合并前旧单（记录按 reference 直接存放）。找不到返回 ''。
+     * 映射缺失时兼容旧单与归并子单（子单经 merged_into 指向局单）。找不到返回 ''。
      */
     private function resolveBetOrder(string $reference): string
     {
@@ -980,8 +1089,11 @@ class PPGameController
         if ($orderNo !== '') {
             return $orderNo;
         }
-        if ($redis->exists('game:record:bet:' . self::PLATFORM . ':' . $reference)) {
-            return $reference;
+        $key = 'game:record:bet:' . self::PLATFORM . ':' . $reference;
+        if ($redis->exists($key)) {
+            // 归并子单（一局一单改造后）：跟随 merged_into 指向局单
+            $mergedInto = (string)$redis->hGet($key, 'merged_into');
+            return $mergedInto !== '' ? $mergedInto : $reference;
         }
         return '';
     }
