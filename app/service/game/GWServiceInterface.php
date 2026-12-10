@@ -168,10 +168,21 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'username' => $this->player->uuid,
             'enname' => $game->game_extend->code,
-            'ip' => request()->getRealIp(),
-            // 'minBet' => 1,  // 選填
-            // 'maxBet' => 1000000  // 選填
+            'ip' => request()->getRealIp()
         ];
+
+        $limitConfig = self::getLimitRedConfig();
+
+        if (! empty($limitConfig)) {
+            $params['minBet'] = $limitConfig['MinBetAmount'];
+            $params['maxBet'] = $limitConfig['MaxBetAmount'];
+
+            $this->log->info('使用限紅配置', [
+                'player_id'      => $this->player->id,
+                'store_admin_id' => $this->player->store_admin_id,
+                'limit_config'   => $limitConfig
+            ]);
+        }
 
         $result = self::doCurl('gameLogin', $params);
 
@@ -381,6 +392,32 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         $this->player = $player;
 
         return true;
+    }
+
+    /**
+     * 取得玩家限紅配置
+     * @return array
+     */
+    public function getLimitRedConfig()
+    {
+        $limitGroupConfig = $this->getLimitGroupConfig('gw_server');
+
+        if (! $this->hasLimitGroupConfigData($limitGroupConfig)) {
+            return null;
+        }
+
+        $configData = $limitGroupConfig->config_data;
+        $limitConfig = [];
+
+        if (isset($configData['min_bet_amount']) && $configData['min_bet_amount'] > 0) {
+            $limitConfig['MinBetAmount'] = $configData['min_bet_amount'];
+        }
+
+        if (isset($configData['max_bet_amount']) && $configData['max_bet_amount'] > 0) {
+            $limitConfig['MaxBetAmount'] = $configData['max_bet_amount'];
+        }
+
+        return empty($limitConfig) ? null : $limitConfig;
     }
 
     public function lobbyLogin()
