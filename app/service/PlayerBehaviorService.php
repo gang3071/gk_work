@@ -242,13 +242,14 @@ class PlayerBehaviorService
         }
 
         // 1d. 電子遊戲（日統計）
-        // 口徑：只算「已結算」下注
+        // 口徑：排除「取消」的下注（含未結算/已結算/待確認）
+        // game_win_amt 使用 diff（= win - bet，帶號輸贏淨額）
         $gameRows = PlayGameRecord::query()
             ->join('player', 'player.id', '=', 'play_game_record.player_id')
             ->where('play_game_record.created_at', '>=', $start)
             ->where('play_game_record.created_at', '<', $end)
             ->where('play_game_record.type', PlayGameRecord::TYPE_BET)
-            ->where('play_game_record.settlement_status', PlayGameRecord::SETTLEMENT_STATUS_SETTLED)
+            ->where('play_game_record.settlement_status', '!=', PlayGameRecord::SETTLEMENT_STATUS_CANCELLED)
             ->whereNull('player.deleted_at')
             ->where('player.is_test', 0)
             ->selectRaw('play_game_record.player_id as player_id,
@@ -281,13 +282,13 @@ class PlayerBehaviorService
                 ['game_cnt', 'game_bet_amt', 'game_win_amt', 'last_game_at', 'updated_at']);
         }
 
-        // 1e. 廠商明細（只算已結算下注）
+        // 1e. 廠商明細（排除取消）
         $platformRows = PlayGameRecord::query()
             ->join('player', 'player.id', '=', 'play_game_record.player_id')
             ->where('play_game_record.created_at', '>=', $start)
             ->where('play_game_record.created_at', '<', $end)
             ->where('play_game_record.type', PlayGameRecord::TYPE_BET)
-            ->where('play_game_record.settlement_status', PlayGameRecord::SETTLEMENT_STATUS_SETTLED)
+            ->where('play_game_record.settlement_status', '!=', PlayGameRecord::SETTLEMENT_STATUS_CANCELLED)
             ->whereNull('player.deleted_at')
             ->where('player.is_test', 0)
             ->selectRaw('play_game_record.player_id as player_id,
@@ -496,11 +497,16 @@ class PlayerBehaviorService
     {
         $nowString = date('Y-m-d H:i:s');
 
-        // 同步 store_admin_id / department_id / player_source / 註冊時間
+        // 只更新「真正有變更」的列（轉店 / 換渠道 / 來源變更）
         $updated = Db::table('player_behavior_summary')
             ->join('player', 'player.id', '=', 'player_behavior_summary.player_id')
             ->whereNull('player.deleted_at')
             ->where('player.is_test', 0)
+            ->where(function ($query) {
+                $query->whereColumn('player_behavior_summary.store_admin_id', '!=', 'player.store_admin_id')
+                    ->orWhereColumn('player_behavior_summary.department_id', '!=', 'player.department_id')
+                    ->orWhereColumn('player_behavior_summary.player_source', '!=', 'player.player_source');
+            })
             ->update([
                 'player_behavior_summary.store_admin_id' => Db::raw('player.store_admin_id'),
                 'player_behavior_summary.department_id' => Db::raw('player.department_id'),
