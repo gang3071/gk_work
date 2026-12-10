@@ -20,6 +20,8 @@ use WebmanTech\LaravelHttpClient\Facades\Http;
 
 class GWServiceInterface extends GameServiceFactory implements GameServiceInterface, SingleWalletServiceInterface
 {
+    use LimitGroupTrait;
+
     public $config;
     public $log;
     public $platform;
