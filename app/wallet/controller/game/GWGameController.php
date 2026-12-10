@@ -66,11 +66,11 @@ class GWGameController
     public function balance(Request $request)
     {
         try {
-            $params = $request->post();
-            $params['headers'] = $request->header();
-            $this->log->info('餘額查詢', ['params' => $params]);
+            $data['body'] = $request->rawBody();
+            $data['header'] = $request->header();
+            $this->log->info('餘額查詢', ['body' => json_decode($data['body'], true), 'header' => $data['header']]);
 
-            $this->service->decrypt($params);
+            $this->service->decrypt($data);
 
             if ($this->service->error) {
                 return self::error($this->service->error);
@@ -97,22 +97,25 @@ class GWGameController
     public function bet(Request $request)
     {
         try {
-            $params = $request->post();
-            $params['headers'] = $request->header();
-            $this->log->info('下注', ['params' => $params]);
-            $this->service->decrypt($params);
+            $data['body'] = $request->rawBody();
+            $data['header'] = $request->header();
+            $this->log->info('下注', ['body' => json_decode($data['body'], true), 'header' => $data['header']]);
+
+            $this->service->decrypt($data);
 
             if ($this->service->error) {
                 return self::error($this->service->error);
             }
 
-            if (empty($params['betId']) || empty($params['rootBetId']) || empty($params['enname']) || !isset($params['amount']) || empty($params['betTime'])) {
+            $body = json_decode($data['body'], true);
+
+            if (empty($body['betId']) || empty($body['rootBetId']) || empty($body['enname']) || !isset($body['amount']) || empty($body['betTime'])) {
                 return self::error(self::API_CODE_INVALID_PARAM);
             }
 
             $player = $this->service->player;
-            $orderNo = $params['betId'];  // 單號
-            $amount = abs($params['amount']);
+            $orderNo = $body['betId'];  // 單號
+            $amount = abs($body['amount']);
 
             $this->log->info('開始調用下注處理器', [
                 'order_no' => $orderNo,
@@ -134,9 +137,9 @@ class GWGameController
                 'order_no' => $orderNo,
                 'platform_id' => $this->service->platform->id,
                 'amount' => $amount,
-                'game_code' => $params['enname'],
+                'game_code' => $body['enname'],
                 'transaction_type' => TransactionType::BET,
-                'original_data' => $params
+                'original_data' => $body
             ];
 
             // 參數驗證
@@ -165,7 +168,7 @@ class GWGameController
                 ]);
 
                 // 遊戲交互日誌
-                logGameInteraction($this->platform, 'bet', $params, [
+                logGameInteraction($this->platform, 'bet', $body, [
                     'ok' => $result['ok'],
                     'balance' => $result['balance'],
                     'order_no' => $orderNo
@@ -205,22 +208,25 @@ class GWGameController
     public function betResult(Request $request)
     {
         try {
-            $params = $request->post();
-            $params['headers'] = $request->header();
-            $this->log->info('結算', ['params' => $params]);
-            $this->service->decrypt($params);
+            $data['body'] = $request->rawBody();
+            $data['header'] = $request->header();
+            $this->log->info('結算', ['body' => json_decode($data['body'], true), 'header' => $data['header']]);
+
+            $this->service->decrypt($data);
 
             if ($this->service->error) {
                 return self::error($this->service->error);
             }
 
-            if (empty($params['betId']) || empty($params['rootBetId']) || empty($params['enname']) || !isset($params['betAmount']) || !isset($params['winAmount'])) {
+            $body = json_decode($data['body'], true);
+
+            if (empty($body['betId']) || empty($body['rootBetId']) || empty($body['enname']) || !isset($body['betAmount']) || !isset($body['winAmount'])) {
                 return self::error(self::API_CODE_INVALID_PARAM);
             }
 
             $player = $this->service->player;
-            $orderNo = $params['betId'];  // 單號
-            $amount = abs($params['winAmount']);
+            $orderNo = $body['betId'];  // 單號
+            $amount = abs($body['winAmount']);
 
             $this->log->info('開始調用結算處理器', [
                 'order_no' => $orderNo,
@@ -236,9 +242,9 @@ class GWGameController
                 'platform_id' => $this->service->platform->id,
                 'amount' => $amount,
                 'diff' => $amount,
-                'game_code' => $params['enname'],
+                'game_code' => $body['enname'],
                 'transaction_type' => TransactionType::SETTLE,
-                'original_data' => $params
+                'original_data' => $body
             ];
 
             // 參數驗證
@@ -313,28 +319,31 @@ class GWGameController
     public function cancelBet(Request $request)
     {
         try {
-            $params = $request->post();
-            $params['headers'] = $request->header();
-            $this->log->info('取消下注', ['params' => $params]);
-            $this->service->decrypt($params);
+            $data['body'] = $request->rawBody();
+            $data['header'] = $request->header();
+            $this->log->info('取消下注', ['body' => json_decode($data['body'], true), 'header' => $data['header']]);
+
+            $this->service->decrypt($data);
 
             if ($this->service->error) {
                 return self::error($this->service->error);
             }
 
-            if (empty($params['betId']) || empty($params['rootBetId']) || empty($params['enname']) || !isset($params['amount'])) {
+            $body = json_decode($data['body'], true);
+
+            if (empty($body['betId']) || empty($body['rootBetId']) || empty($body['enname']) || !isset($body['amount'])) {
                 return self::error(self::API_CODE_INVALID_PARAM);
             }
 
             $player = $this->service->player;
-            $orderNo = $params['betId'];  // 單號
+            $orderNo = $body['betId'];  // 單號
             $refundAmount = getBetAmountWithFallback($this->platform, $orderNo, $player->id, $this->service->platform->id);
 
-            if ($refundAmount != $params['amount']) {
+            if ($refundAmount != $body['amount']) {
                 $this->log->error('取消下注金額不一致', [
                     'order_no' => $orderNo,
                     'refundAmount' => $refundAmount,
-                    'betAmount' => $params['amount']
+                    'betAmount' => $body['amount']
                 ]);
 
                 return self::error(self::API_CODE_INVALID_PARAM);
@@ -345,7 +354,7 @@ class GWGameController
                 'platform_id' => $this->service->platform->id,
                 'refund_amount' => $refundAmount,
                 'transaction_type' => TransactionType::CANCEL_REFUND,
-                'original_data' => $params
+                'original_data' => $body
             ];
 
             // 參數驗證
@@ -390,7 +399,7 @@ class GWGameController
 
                 if ($result['error'] == 'order_not_found') {
                     $this->log->error('取消下注訂單不存在', ['order_no' => $orderNo]);
-                    return self::error(self::API_CODE_INVALID_PARAM);
+                    return self::error(self::API_CODE_ORDER_NOT_EXIST);
                 }
             }
 

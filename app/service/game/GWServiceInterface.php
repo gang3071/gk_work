@@ -343,34 +343,34 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
 
     /**
      * 解密
-     * @param $params
+     * @param $data
      * @return bool|int
      */
-    public function decrypt($params)
+    public function decrypt($data)
     {
-        $headers = $params['headers'];
-        unset($params['headers']);
+        $body = json_decode($data['body'], true);
+        $header = $data['header'];
 
-        if (empty($params['username']) || empty($headers['x-wallet-timestamp']) || empty($headers['x-wallet-request-id']) || empty($headers['x-wallet-signature'])) {
+        if (empty($body['username']) || empty($header['x-wallet-timestamp']) || empty($header['x-wallet-request-id']) || empty($header['x-wallet-signature'])) {
             return $this->error = GWGameController::API_CODE_INVALID_PARAM;
         }
 
-        $this->requestId = $headers['x-wallet-request-id'];
-        $string = $headers['x-wallet-timestamp'] . "\n" . $headers['x-wallet-request-id'] . "\n" . json_encode($params);
+        $this->requestId = $header['x-wallet-request-id'];
+        $string = $header['x-wallet-timestamp'] . "\n" . $header['x-wallet-request-id'] . "\n" . $data['body'];
         $signature = hash_hmac('sha256', $string, $this->config['key']);
 
-        if (is_array($headers['x-wallet-signature'])) {
+        if (is_array($header['x-wallet-signature'])) {
             // 更換簽名字串時，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
-            if (! in_array($signature, $headers['x-wallet-signature'])) {
+            if (! in_array($signature, $header['x-wallet-signature'])) {
                 return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;
             }
         } else {
-            if ($signature != $headers['x-wallet-signature']) {
+            if ($signature != $header['x-wallet-signature']) {
                 return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;
             }
         }
 
-        $player = PlayerCacheService::getByUuid($params['username']);
+        $player = PlayerCacheService::getByUuid($body['username']);
 
         if (! $player) {
             return $this->error = GWGameController::API_CODE_PLAYER_NOT_EXIST;
