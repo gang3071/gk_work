@@ -359,9 +359,11 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         $string = $header['x-wallet-timestamp'] . "\n" . $header['x-wallet-request-id'] . "\n" . $data['body'];
         $signature = hash_hmac('sha256', $string, $this->config['key']);
 
-        if (is_array($header['x-wallet-signature'])) {
+        if (strpos($header['x-wallet-signature'], ',') !== false) {
             // 更換簽名字串時，新舊簽名會一併傳送，若簽名不在其中則驗證失敗
-            if (! in_array($signature, $header['x-wallet-signature'])) {
+            $walletSignature = explode(',', $header['x-wallet-signature']);
+
+            if (! in_array($signature, $walletSignature)) {
                 return $this->error = GWGameController::API_CODE_DECRYPT_ERROR;
             }
         } else {
