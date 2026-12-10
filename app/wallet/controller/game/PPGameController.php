@@ -395,6 +395,10 @@ class PPGameController
                 'order' => $this->orderState($orderNo),
             ]);
 
+            // FRB 回合总赢记账（分）：bonusWin 只作对账校验不再加款（PP 验收建议方案二），
+            // 此累计值即该 bonusCode 下逐局派彩的实际已付总额
+            $this->recordFrbCredited((int)$player->id, (string)($params['bonusCode'] ?? ''), $totalWin);
+
             return $this->winResponse($this->transactionId('result', $reference), $player, (float)$result['balance']);
         } catch (Exception $e) {
             return $this->handleException('result', $e, $params);
@@ -403,15 +407,104 @@ class PPGameController
 
     // ==================== 3.8 BonusWin（FRB 免费回合赢奖，异步） ====================
 
+    /**
+     * 3.9 BonusWin（FRB 免费回合总赢）—— 只作对账校验，不加款（PP 验收建议方案二）。
+     *
+     * FRB 期间 /result 已逐局派彩；bonusWin 只携带回合总赢，若再加款会双派
+     * （2026-12-10 验收实测：Result 2.25 + BonusWin 2.25 = 共派 4.5，期望 2.25）。
+     * 行为：校验金额与该 bonusCode 已派彩累计额一致（仅记日志，不阻断），
+     * 幂等返回 transactionId 与当前余额，不动钱包、不产生订单记录。
+     */
     public function bonusWin(Request $request): Response
     {
-        return $this->simpleWin(
-            $request,
-            'bonusWin',
-            ['userId', 'amount', 'reference', 'providerId', 'timestamp'],
-            TransactionType::SETTLE_FREEGAME,
-            'reward'
-        );
+        $params = $request->post();
+        // 全量入口日志（任何校验失败都可见，排障第一现场）
+        $this->logger->info('bonusWin', [$params]);
+        try {
+            if (!$this->service->verifyHash($params)) {
+                $this->logger->warning('bonusWin 拒绝：签名校验失败', ['params' => $params]);
+                return $this->ppResponse([], 5, 'Invalid hash code');
+            }
+            if ($missing = $this->missing($params, ['userId', 'amount', 'reference', 'providerId', 'timestamp'])) {
+                $this->logger->warning('bonusWin 拒绝：缺少必填参数', ['missing' => $missing, 'params' => $params]);
+                return $this->ppResponse([], 7, 'Bad parameters: ' . implode(',', $missing));
+            }
+            if (!is_numeric($params['amount']) || (float)$params['amount'] < 0) {
+                $this->logger->warning('bonusWin 拒绝：amount 非法', ['amount' => $params['amount'] ?? null]);
+                return $this->ppResponse([], 7, 'Bad parameters: amount');
+            }
+            $player = Player::query()->where('uuid', $params['userId'])->first();
+            if ($err = $this->guardPlayer($player)) {
+                return $err;
+            }
+            $reference = (string)$params['reference'];
+            $win = round((float)$params['amount'], 2);
+
+            // 幂等：同 reference 重试返回同一 transactionId（3.6 语义）
+            if ($existingTx = $this->existingTransactionId('bonusWin', $reference)) {
+                return $this->winResponse($existingTx, $player);
+            }
+
+            // 对账校验（checksum）：与该 bonusCode 已逐局派彩累计额比对，仅记录不加款
+            $this->verifyFrbCredited((int)$player->id, (string)($params['bonusCode'] ?? ''), $win, $reference);
+
+            logGameInteraction(self::PLATFORM, 'bonusWin', $params, [
+                'credited' => 0,
+                'checksum_amount' => $win,
+            ]);
+
+            // 不加款：返回当前余额
+            return $this->winResponse($this->transactionId('bonusWin', $reference), $player);
+        } catch (Exception $e) {
+            return $this->handleException('bonusWin', $e, $params);
+        }
+    }
+
+    /** FRB 已派彩记账（分）：result 逐局派彩后累计，供 bonusWin 对账 */
+    private function recordFrbCredited(int $playerId, string $bonusCode, float $winYuan): void
+    {
+        if ($bonusCode === '' || $winYuan == 0) {
+            return;
+        }
+        try {
+            $key = 'pp:frb:credited:' . $playerId . ':' . $bonusCode;
+            Redis::connection()->incrBy($key, (int)round($winYuan * 100));
+            Redis::connection()->expire($key, 86400);
+        } catch (\Throwable $e) {
+            $this->logger->warning('FRB 派彩记账失败', ['player_id' => $playerId, 'bonus_code' => $bonusCode, 'error' => $e->getMessage()]);
+        }
+    }
+
+    /**
+     * bonusWin 对账校验（仅记日志，不影响响应）：
+     * 报送总额与逐局派彩累计一致 → info；不一致 → warning（供运营核对，PP 侧仍按成功响应）。
+     */
+    private function verifyFrbCredited(int $playerId, string $bonusCode, float $winYuan, string $reference): void
+    {
+        if ($bonusCode === '') {
+            $this->logger->info('bonusWin 对账跳过：无 bonusCode', ['reference' => $reference, 'amount' => $winYuan]);
+            return;
+        }
+        try {
+            $creditedCents = (int)Redis::connection()->get('pp:frb:credited:' . $playerId . ':' . $bonusCode);
+            $reportedCents = (int)round($winYuan * 100);
+            if ($creditedCents === $reportedCents) {
+                $this->logger->info('bonusWin 对账一致', [
+                    'reference' => $reference,
+                    'bonus_code' => $bonusCode,
+                    'amount_yuan' => $winYuan,
+                ]);
+            } else {
+                $this->logger->warning('bonusWin 对账不一致：报送总赢与逐局派彩累计不符', [
+                    'reference' => $reference,
+                    'bonus_code' => $bonusCode,
+                    'reported_yuan' => $winYuan,
+                    'credited_yuan' => round($creditedCents / 100, 2),
+                ]);
+            }
+        } catch (\Throwable $e) {
+            $this->logger->warning('bonusWin 对账失败', ['reference' => $reference, 'error' => $e->getMessage()]);
+        }
     }
 
     // ==================== 3.9 JackpotWin（累积奖金派彩） ====================
