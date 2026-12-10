@@ -91,6 +91,9 @@ class O8GameController
 
     private $logger;
 
+    /** 请求内已查过的数据库主单（order_no → PlayGameRecord），避免同单重复 SELECT */
+    private array $dbOrderMemo = [];
+
     public function __construct()
     {
         $this->service = GameServiceFactory::createService(GameServiceFactory::TYPE_O8);
@@ -216,10 +219,13 @@ class O8GameController
             $orders = $params['transactions'];
             $return = ['transactions' => []];
 
+            // ✅ 批量预载玩家（一次查询，避免批次内逐条查库 N+1）
+            $players = $this->preloadPlayers($orders);
+
             // 批量处理每个订单（每个订单一次 Lua 原子操作）
             foreach ($orders as $order) {
                 /** @var Player $player */
-                $player = Player::query()->where('uuid', $order['userid'])->first();
+                $player = $players->get((string)($order['userid'] ?? ''));
                 if (empty($player)) {
                     continue;
                 }
@@ -399,10 +405,13 @@ class O8GameController
             $orders = $params['transactions'];
             $return = ['transactions' => []];
 
+            // ✅ 批量预载玩家（一次查询，避免批次内逐条查库 N+1）
+            $players = $this->preloadPlayers($orders);
+
             // 批量处理每个订单（每个订单一次 Lua 原子操作）
             foreach ($orders as $order) {
                 /** @var Player $player */
-                $player = Player::query()->where('uuid', $order['userid'])->first();
+                $player = $players->get((string)($order['userid'] ?? ''));
                 if (empty($player)) {
                     continue;
                 }
@@ -818,9 +827,12 @@ class O8GameController
             $orders = $params['transactions'];
             $return = ['transactions' => []];
 
+            // ✅ 批量预载玩家（一次查询，避免批次内逐条查库 N+1）
+            $players = $this->preloadPlayers($orders);
+
             foreach ($orders as $order) {
                 /** @var Player $player */
-                $player = Player::query()->where('uuid', $order['userid'])->first();
+                $player = $players->get((string)($order['userid'] ?? ''));
                 if (empty($player)) {
                     $return['transactions'][] = [
                         'txid' => '',
@@ -978,13 +990,30 @@ class O8GameController
 
     /**
      * 解析交易所属平台ID：gamecode 经 GameExtend 映射（下注/结算/取消必须写同一平台，
-     * 否则同局记录分裂到两个平台），映射不到回退 O8 平台本身
+     * 否则同局记录分裂到两个平台），映射不到回退 O8 平台本身。
+     *
+     * ⚠️ 进程内缓存（映射几乎不变）：game_extend 无可靠索引证据，逐笔查库是热路径负担，
+     * 缓存 TTL 过后自动重新加载，兼顾效率与映射变更生效。
      */
+    private static array $platformIdCache = [];
+
+    private const PLATFORM_ID_CACHE_TTL = 300;
+
     private function resolvePlatformId(array $order): int
     {
-        return (int)(GameExtend::query()
-            ->where('code', (string)($order['gamecode'] ?? ''))
+        $gameCode = (string)($order['gamecode'] ?? '');
+        $now = time();
+        if (isset(self::$platformIdCache[$gameCode]) && self::$platformIdCache[$gameCode]['exp'] > $now) {
+            return self::$platformIdCache[$gameCode]['id'];
+        }
+
+        $platformId = (int)(GameExtend::query()
+            ->where('code', $gameCode)
             ->value('platform_id') ?? $this->service->platform->id);
+
+        self::$platformIdCache[$gameCode] = ['id' => $platformId, 'exp' => $now + self::PLATFORM_ID_CACHE_TTL];
+
+        return $platformId;
     }
 
     /**
@@ -1014,6 +1043,24 @@ class O8GameController
     }
 
     /**
+     * 批量预载玩家（uuid 有唯一索引 uk_uuid）：一次 whereIn 取回本请求全部玩家，
+     * 供批次循环零查库取用
+     */
+    private function preloadPlayers(array $orders): \Illuminate\Support\Collection
+    {
+        $userIds = array_values(array_unique(array_filter(array_map(
+            static fn($o) => (string)($o['userid'] ?? ''),
+            $orders
+        ))));
+
+        if (empty($userIds)) {
+            return new \Illuminate\Support\Collection();
+        }
+
+        return Player::query()->whereIn('uuid', $userIds)->get()->keyBy('uuid');
+    }
+
+    /**
      * 按单号查数据库订单（只走 idx_order_no 索引单行查询）。
      *
      * ⚠️ 禁止用 original_data/action_data 的 JSON 表达式做关联匹配：
@@ -1027,6 +1074,11 @@ class O8GameController
             return null;
         }
 
+        // 请求内记忆：同一单号在一次请求里可能被反查与归并各取一次，避免重复 SELECT
+        if (isset($this->dbOrderMemo[$orderNo])) {
+            return $this->dbOrderMemo[$orderNo];
+        }
+
         try {
             /** @var PlayGameRecord|null $record */
             $record = PlayGameRecord::query()
@@ -1034,6 +1086,10 @@ class O8GameController
                 ->where('player_id', $playerId)
                 ->orderByDesc('id')
                 ->first();
+
+            if ($record !== null) {
+                $this->dbOrderMemo[$orderNo] = $record;
+            }
 
             return $record;
         } catch (\Throwable $e) {
@@ -1049,18 +1105,14 @@ class O8GameController
     /**
      * 反查本笔交易所属的同局主单：
      * 1) 先按关联标识（refptxid → roundid → externalroundid → betid → txid → ptxid）逐个查 Redis（O(1)）；
-     * 2) 全未命中时，用首个关联标识做一次索引查询兜底（每笔交易最多 1 次 SQL）。
+     * 2) 全未命中时，仅用 refptxid 做一次索引查询兜底（roundid/betid 等从不是单号，查库纯浪费）。
      */
     private function resolveMergeTarget(array $order, int $playerId, string $selfOrderNo = ''): ?string
     {
-        $primaryId = '';
         foreach (self::LINK_FIELDS as $field) {
             $id = (string)($order[$field] ?? '');
             if ($id === '' || $id === $selfOrderNo) {
                 continue;
-            }
-            if ($primaryId === '') {
-                $primaryId = $id;
             }
             $found = $this->resolveMergeOrder($id, $playerId);
             if ($found !== null && $found !== $selfOrderNo) {
@@ -1068,9 +1120,10 @@ class O8GameController
             }
         }
 
-        // Redis 全未命中：单次索引查询兜底（order_no 命中才算，不允许 JSON 匹配）
-        if ($primaryId !== '') {
-            $record = $this->findDbOrder($primaryId, $playerId);
+        // Redis 全未命中：用 refptxid 做一次单号索引查询兜底（每笔交易最多 1 次 SQL）
+        $refPtxid = (string)($order['refptxid'] ?? '');
+        if ($refPtxid !== '' && $refPtxid !== $selfOrderNo) {
+            $record = $this->findDbOrder($refPtxid, $playerId);
             if ($record !== null && (string)$record->order_no !== $selfOrderNo) {
                 return (string)$record->order_no;
             }
