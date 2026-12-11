@@ -3,6 +3,7 @@
 namespace app\service\game;
 
 use app\exception\GameException;
+use app\model\ChannelGameWeb;
 use app\model\Game;
 use app\model\GameExtend;
 use app\model\GamePlatform;
@@ -16,6 +17,7 @@ use Exception;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 use Illuminate\Support\Str;
+use support\Cache;
 use support\Log;
 use WebmanTech\LaravelHttpClient\Facades\Http;
 
@@ -179,8 +181,8 @@ class RSGLiveServiceInterface extends GameServiceFactory implements GameServiceI
             ->post($url);
 
 
-        $data = $response->body();
-        $data = openssl_decrypt(base64_decode($data), 'DES-CBC', $config['DesKey'], OPENSSL_RAW_DATA,
+        $raw = $response->body();
+        $data = openssl_decrypt(base64_decode($raw), 'DES-CBC', $config['DesKey'], OPENSSL_RAW_DATA,
             $config['DesIV']);
 
         if (!$response->ok()) {
@@ -226,6 +228,9 @@ class RSGLiveServiceInterface extends GameServiceFactory implements GameServiceI
         if ($res['msgId'] != $this->successCode) {
             throw new GameException($this->failCode[$res['msgId']], 0);
         }
+
+        //处理用户token 保证检查用户时的token准确性
+        Cache::set('rsg_live_user_token_'.$this->player->uuid,strtolower($res['data']['token']??''));
 
         return $res['data']['url'] ?? '';
     }
@@ -554,12 +559,6 @@ class RSGLiveServiceInterface extends GameServiceFactory implements GameServiceI
         return $data;
     }
 
-    public function getWebId()
-    {
-        //todo 后续需要去后台手动创建每个渠道各自的webid  暂时写死方便测试
-        return 'gk198';
-    }
-
     /**
      * 加密
      * @param $data
@@ -585,6 +584,11 @@ class RSGLiveServiceInterface extends GameServiceFactory implements GameServiceI
 
         $key = $this->config['client_id'] . $this->config['client_secret'];
         return JWT::encode($SessionTokenPayload, $key, 'HS256');
+    }
+
+    public function getWebId()
+    {
+        return $this->config['WebId'];
     }
 
 }

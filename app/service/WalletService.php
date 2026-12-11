@@ -18,7 +18,8 @@ class WalletService
     private const CACHE_PREFIX = 'wallet:balance:';
 
     // 缓存过期时间（秒）
-    private const CACHE_TTL = 3600; // 1小时
+    // ⚠️ 已废弃：余额缓存现在永不过期（Redis as Single Source of Truth）
+    // private const CACHE_TTL = 5184000; // 60天 (60 * 24 * 3600)
 
     // 短期缓存过期时间（用于高频访问的玩家）
     private const CACHE_TTL_SHORT = 300; // 5分钟
@@ -58,17 +59,17 @@ class WalletService
             if (!$forceRefresh) {
                 $cached = Redis::get($cacheKey);
                 if ($cached !== null && $cached !== false) {
-                    return (float)$cached;
+                    return round((float)$cached, 2);
                 }
             }
 
             // 缓存未命中或强制刷新，从数据库读取
             $balance = self::getBalanceFromDB($playerId, $platformId);
 
-            // 写入缓存
-            Redis::setex($cacheKey, self::CACHE_TTL, $balance);
+            // 写入缓存（永不过期，Redis 是余额的唯一实时标准）
+            Redis::set($cacheKey, $balance);
 
-            return $balance;
+            return round($balance, 2);
 
         } catch (\Throwable $e) {
             Log::error('WalletService::getBalance 异常', [
@@ -105,15 +106,15 @@ class WalletService
             if ($result['ok'] == 0) {
                 return [
                     'success' => false,
-                    'balance' => (float)$result['balance'],
-                    'old_balance' => (float)$result['balance'],
+                    'balance' => round((float)$result['balance'], 2),
+                    'old_balance' => round((float)$result['balance'], 2),
                     'error' => $result['error'] ?? '余额不足'
                 ];
             }
 
             return [
                 'success' => true,
-                'balance' => (float)$result['balance'],
+                'balance' => round((float)$result['balance'], 2),
                 'old_balance' => 0, // Lua 脚本未返回旧余额
             ];
 
@@ -153,12 +154,12 @@ class WalletService
             }
 
             // 使用 Lua 原子脚本加款
-            $newBalance = self::atomicIncrement($playerId, $amount);
+            $incrementResult = self::atomicIncrement($playerId, $amount);
 
             return [
                 'success' => true,
-                'balance' => (float)$newBalance,
-                'old_balance' => 0, // Lua 脚本未返回旧余额
+                'balance' => round($incrementResult['balance'], 2),
+                'old_balance' => round($incrementResult['old'] ?? 0, 2),
             ];
 
         } catch (\Throwable $e) {
@@ -248,16 +249,17 @@ class WalletService
      * @param int $playerId 玩家ID
      * @param int $platformId 平台ID
      * @param float $balance 余额
-     * @param int $ttl 过期时间（秒）
+     * @param int $ttl (已废弃) 过期时间 - 余额已改为永不过期
      * @return bool
      */
-    public static function updateCache(int $playerId, int $platformId, float $balance, int $ttl = self::CACHE_TTL): bool
+    public static function updateCache(int $playerId, int $platformId, float $balance, int $ttl = 0): bool
     {
         $startTime = microtime(true);
 
         try {
             $cacheKey = self::getCacheKey($playerId);
-            Redis::setex($cacheKey, $ttl, $balance);
+            // ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+            Redis::set($cacheKey, $balance);
 
             $duration = (microtime(true) - $startTime) * 1000;
 
@@ -265,7 +267,7 @@ class WalletService
                 'player_id' => $playerId,
                 'platform_id' => $platformId,
                 'balance' => $balance,
-                'ttl' => $ttl,
+                'ttl' => 'never_expire',
                 'cache_time' => round($duration, 2) . 'ms',
             ]);
 
@@ -299,7 +301,7 @@ class WalletService
             ->where('platform_id', $platformId)
             ->value('money');
 
-        return (float)($balance ?? 0);
+        return round((float)($balance ?? 0), 2);
     }
 
     /**
@@ -348,7 +350,7 @@ class WalletService
 
             foreach ($playerIds as $index => $playerId) {
                 if (isset($cached[$index]) && $cached[$index] !== false) {
-                    $result[$playerId] = (float)$cached[$index];
+                    $result[$playerId] = round((float)$cached[$index], 2);
                 } else {
                     $missingPlayerIds[] = $playerId;
                 }
@@ -362,7 +364,7 @@ class WalletService
 
                 $foundPlayerIds = [];
                 foreach ($wallets as $wallet) {
-                    $balance = (float)$wallet->money;
+                    $balance = round((float)$wallet->money, 2);
                     $result[$wallet->player_id] = $balance;
                     $foundPlayerIds[] = $wallet->player_id;
 
@@ -373,9 +375,9 @@ class WalletService
                 // 补充数据库中不存在的玩家（余额为0）
                 $notFoundPlayerIds = array_diff($missingPlayerIds, $foundPlayerIds);
                 foreach ($notFoundPlayerIds as $playerId) {
-                    $result[$playerId] = 0.0;
+                    $result[$playerId] = 0.00;
                     // 缓存不存在的玩家（避免缓存穿透）
-                    self::updateCache($playerId, $platformId, 0.0);
+                    self::updateCache($playerId, $platformId, 0.00);
                 }
             }
 
@@ -468,13 +470,13 @@ class WalletService
     private const LUA_ATOMIC_INCREMENT = <<<'LUA'
 local key = KEYS[1]
 local amount = tonumber(ARGV[1])
-local ttl = tonumber(ARGV[2]) or 3600
 
 local currentBalance = tonumber(redis.call('GET', key)) or 0
 local newBalance = currentBalance + amount
 
-redis.call('SETEX', key, ttl, newBalance)
-return cjson.encode({old = currentBalance, new = newBalance})
+-- ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+redis.call('SET', key, newBalance)
+return cjson.encode({ok = 1, balance = newBalance, old = currentBalance, new = newBalance})
 LUA;
 
     /**
@@ -483,18 +485,89 @@ LUA;
     private const LUA_ATOMIC_DECREMENT = <<<'LUA'
 local key = KEYS[1]
 local amount = tonumber(ARGV[1])
-local ttl = tonumber(ARGV[2]) or 3600
 
 local currentBalance = tonumber(redis.call('GET', key)) or 0
 
--- 余额不足检查
-if currentBalance < amount then
+-- 余额不足检查（添加 0.01 容差以解决浮点数精度问题）
+local tolerance = 0.01
+if currentBalance + tolerance < amount then
     return cjson.encode({ok = 0, error = "insufficient_balance", balance = currentBalance, old = currentBalance})
 end
 
 local newBalance = currentBalance - amount
-redis.call('SETEX', key, ttl, newBalance)
+
+-- 防止负数余额
+if newBalance < 0 then
+    newBalance = 0
+end
+
+-- ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+redis.call('SET', key, newBalance)
 return cjson.encode({ok = 1, balance = newBalance, old = currentBalance, new = newBalance})
+LUA;
+
+    /**
+     * Lua 脚本：原子性洗分操作
+     *
+     * 功能：在 Redis 中原子性完成"读取-计算-扣款"
+     * - 读取当前余额
+     * - 计算可洗分金额（向下取整到百位）
+     * - 检查余额是否足够
+     * - 原子性扣款
+     *
+     * 优势：
+     * - 完全避免 TOCTOU 问题
+     * - 保证并发安全
+     * - 自动处理浮点数精度问题
+     */
+    private const LUA_ATOMIC_WASH = <<<'LUA'
+local key = KEYS[1]
+local minWashAmount = tonumber(ARGV[1]) or 100  -- 最小洗分金额（默认100）
+
+local currentBalance = tonumber(redis.call('GET', key)) or 0
+
+-- 计算可洗分金额：向下取整到百位
+local washAmount = math.floor(currentBalance / 100) * 100
+
+-- 检查最小洗分金额
+if washAmount < minWashAmount then
+    return cjson.encode({
+        ok = 0,
+        error = "insufficient_wash_amount",
+        balance = currentBalance,
+        wash_amount = 0,
+        min_required = minWashAmount
+    })
+end
+
+-- 检查余额是否足够（带容差）
+local tolerance = 0.01
+if currentBalance + tolerance < washAmount then
+    return cjson.encode({
+        ok = 0,
+        error = "insufficient_balance",
+        balance = currentBalance,
+        wash_amount = washAmount
+    })
+end
+
+-- 扣除洗分金额
+local newBalance = currentBalance - washAmount
+
+-- 防止负数余额
+if newBalance < 0 then
+    newBalance = 0
+end
+
+-- ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+redis.call('SET', key, newBalance)
+
+return cjson.encode({
+    ok = 1,
+    balance = newBalance,           -- 扣款后余额
+    old_balance = currentBalance,   -- 扣款前余额
+    wash_amount = washAmount        -- 实际洗分金额
+})
 LUA;
 
     /**
@@ -513,10 +586,10 @@ LUA;
      *
      * @param int $playerId 玩家ID
      * @param float $amount 增加金额（必须 > 0）
-     * @param int $ttl Redis 缓存过期时间（秒），默认 3600
+     * @param int $ttl (已废弃) Redis 缓存过期时间 - 余额已改为永不过期
      * @return float 新余额
      */
-    public static function atomicIncrement(int $playerId, float $amount, int $ttl = 3600): float
+    public static function atomicIncrement(int $playerId, float $amount, int $ttl = 0): array
     {
         if ($amount <= 0) {
             throw new \InvalidArgumentException('Amount must be greater than 0');
@@ -526,30 +599,38 @@ LUA;
             $cacheKey = self::getCacheKey($playerId);
 
             // 执行 Lua 脚本，原子性增加余额
-            $result = Redis::eval(
+            $resultJson = Redis::eval(
                 self::LUA_ATOMIC_INCREMENT,
                 1,  // KEYS 数量
                 $cacheKey,  // KEYS[1]
-                $amount,    // ARGV[1]
-                $ttl        // ARGV[2]
+                $amount     // ARGV[1]
             );
 
-            // 解析返回的 JSON：{old: 旧余额, new: 新余额}
-            $balanceData = json_decode($result, true);
-            $oldBalance = (float)($balanceData['old'] ?? 0);
-            $newBalance = (float)($balanceData['new'] ?? 0);
+            // 解析返回的 JSON：{ok, balance, old, new}
+            $result = json_decode($resultJson, true);
+
+            // 格式化余额精度
+            if (isset($result['balance'])) {
+                $result['balance'] = round((float)$result['balance'], 2);
+            }
+            if (isset($result['old'])) {
+                $result['old'] = round((float)$result['old'], 2);
+            }
+            if (isset($result['new'])) {
+                $result['new'] = round((float)$result['new'], 2);
+            }
 
             // ✅ 异步同步数据库（Redis 是实时标准，数据库用于持久化）
-            self::asyncUpdateDB($playerId, $newBalance);
+            self::asyncUpdateDB($playerId, $result['balance']);
 
             Log::info('WalletService::atomicIncrement 成功', [
                 'player_id' => $playerId,
                 'amount' => $amount,
-                'old_balance' => $oldBalance,
-                'new_balance' => $newBalance,
+                'old_balance' => $result['old'] ?? 0,
+                'new_balance' => $result['balance'],
             ]);
 
-            return $newBalance;
+            return $result;
 
         } catch (\Throwable $e) {
             Log::error('WalletService::atomicIncrement 失败', [
@@ -577,10 +658,10 @@ LUA;
      *
      * @param int $playerId 玩家ID
      * @param float $amount 减少金额（必须 > 0）
-     * @param int $ttl Redis 缓存过期时间（秒），默认 3600
+     * @param int $ttl (已废弃) Redis 缓存过期时间 - 余额已改为永不过期
      * @return array ['ok' => 1, 'balance' => 新余额] 或 ['ok' => 0, 'error' => 'insufficient_balance', 'balance' => 当前余额]
      */
-    public static function atomicDecrement(int $playerId, float $amount, int $ttl = 3600): array
+    public static function atomicDecrement(int $playerId, float $amount, int $ttl = 0): array
     {
         if ($amount <= 0) {
             throw new \InvalidArgumentException('Amount must be greater than 0');
@@ -589,20 +670,29 @@ LUA;
         try {
             $cacheKey = self::getCacheKey($playerId);
 
+            // 记录 Redis 原始值，便于排查精度问题
+            $rawRedisValue = Redis::get($cacheKey);
+            if ($rawRedisValue !== null && $rawRedisValue !== false) {
+                Log::debug('WalletService: Atomic decrement - Redis raw value', [
+                    'player_id' => $playerId,
+                    'raw_value' => $rawRedisValue,
+                    'amount_to_deduct' => $amount,
+                ]);
+            }
+
             // 执行 Lua 脚本，原子性减少余额
             $resultJson = Redis::eval(
                 self::LUA_ATOMIC_DECREMENT,
                 1,  // KEYS 数量
                 $cacheKey,  // KEYS[1]
-                $amount,    // ARGV[1]
-                $ttl        // ARGV[2]
+                $amount     // ARGV[1]
             );
 
             $result = json_decode($resultJson, true);
 
             if ($result['ok'] == 1) {
-                $oldBalance = (float)($result['old'] ?? 0);
-                $newBalance = (float)($result['new'] ?? 0);
+                $oldBalance = round((float)($result['old'] ?? 0), 2);
+                $newBalance = round((float)($result['new'] ?? 0), 2);
 
                 // ✅ 异步同步数据库（仅在扣款成功时）
                 self::asyncUpdateDB($playerId, $newBalance);
@@ -611,9 +701,16 @@ LUA;
                     'player_id' => $playerId,
                     'amount' => $amount,
                     'old_balance' => $oldBalance,
-                    'new_balance' => $result['balance'],
+                    'new_balance' => $newBalance,
                 ]);
+
+                // 格式化返回值
+                $result['balance'] = $newBalance;
+                $result['old'] = $oldBalance;
             } else {
+                // 余额不足时也格式化
+                $result['balance'] = round((float)($result['balance'] ?? 0), 2);
+
                 Log::warning('WalletService::atomicDecrement 失败 - 余额不足', [
                     'player_id' => $playerId,
                     'amount' => $amount,
@@ -627,6 +724,92 @@ LUA;
             Log::error('WalletService::atomicDecrement 异常', [
                 'player_id' => $playerId,
                 'amount' => $amount,
+                'error' => $e->getMessage(),
+            ]);
+            throw $e;
+        }
+    }
+
+    /**
+     * 原子性洗分操作（完全避免 TOCTOU 问题）
+     *
+     * 在 Redis 中原子性完成：
+     * 1. 读取当前余额
+     * 2. 计算可洗分金额（向下取整到百位）
+     * 3. 检查余额是否足够
+     * 4. 原子性扣款
+     *
+     * 优势：
+     * - 完全避免 Time-of-Check to Time-of-Use (TOCTOU) 竞态条件
+     * - 保证并发安全
+     * - 自动处理浮点数精度问题
+     * - 消除两次读取余额之间的时间窗口
+     *
+     * @param int $playerId 玩家ID
+     * @param int $minWashAmount 最小洗分金额（默认100）
+     * @param int $ttl (已废弃) Redis 缓存过期时间 - 余额已改为永不过期
+     * @return array [
+     *   'ok' => 1,                 // 成功标志
+     *   'balance' => 新余额,
+     *   'old_balance' => 扣款前余额,
+     *   'wash_amount' => 实际洗分金额
+     * ] 或 [
+     *   'ok' => 0,
+     *   'error' => 错误类型,
+     *   'balance' => 当前余额
+     * ]
+     */
+    public static function atomicWash(int $playerId, int $minWashAmount = 100, int $ttl = 0): array
+    {
+        try {
+            $cacheKey = self::getCacheKey($playerId);
+
+            // 执行 Lua 脚本，原子性完成洗分操作
+            $resultJson = Redis::eval(
+                self::LUA_ATOMIC_WASH,
+                1,  // KEYS 数量
+                $cacheKey,      // KEYS[1]
+                $minWashAmount  // ARGV[1]
+            );
+
+            $result = json_decode($resultJson, true);
+
+            // 格式化余额精度
+            if (isset($result['balance'])) {
+                $result['balance'] = round((float)$result['balance'], 2);
+            }
+            if (isset($result['old_balance'])) {
+                $result['old_balance'] = round((float)$result['old_balance'], 2);
+            }
+            if (isset($result['wash_amount'])) {
+                $result['wash_amount'] = round((float)$result['wash_amount'], 2);
+            }
+
+            if ($result['ok'] == 1) {
+                // ✅ 异步同步数据库
+                self::asyncUpdateDB($playerId, $result['balance']);
+
+                Log::info('WalletService::atomicWash 成功', [
+                    'player_id' => $playerId,
+                    'old_balance' => $result['old_balance'],
+                    'wash_amount' => $result['wash_amount'],
+                    'new_balance' => $result['balance'],
+                ]);
+            } else {
+                Log::warning('WalletService::atomicWash 失败', [
+                    'player_id' => $playerId,
+                    'error' => $result['error'] ?? 'unknown',
+                    'current_balance' => $result['balance'] ?? 0,
+                    'wash_amount' => $result['wash_amount'] ?? 0,
+                    'min_required' => $result['min_required'] ?? $minWashAmount,
+                ]);
+            }
+
+            return $result;
+
+        } catch (\Throwable $e) {
+            Log::error('WalletService::atomicWash 异常', [
+                'player_id' => $playerId,
                 'error' => $e->getMessage(),
             ]);
             throw $e;

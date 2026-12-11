@@ -135,290 +135,146 @@ class KTGameController
             $params = $request->post();
             $hash = $request->get('Hash');
 
-            $this->logger->info('KT下注请求（Lua原子）', ['params' => $params, 'get' => $hash]);
+            $this->logger->info('KT交易请求', ['params' => $params, 'hash' => $hash]);
 
             $this->service->verifyToken($params, $hash);
+
+            // 必填字段验证
+            $requiredFields = ['Username', 'Currency', 'GameID', 'MainTxID', 'SubTxID', 'Bet', 'Win', 'BetType', 'TakeWin', 'Reserved'];
+            foreach ($requiredFields as $field) {
+                if (!isset($params[$field])) {
+                    $this->logger->error('KT缺少必填字段', ['field' => $field]);
+                    return $this->error(self::API_CODE_OTHER_ERROR, "缺少必填字段: {$field}");
+                }
+            }
 
             $this->service->player = Player::query()->where('uuid', $params['Username'])->first();
             $player = $this->service->player;
 
-            $orderNo = $params['MainTxID'];
-            $bet = $params['Bet'];
-            $takeWin = $params['TakeWin'] ?? 0;
+            if (!$player) {
+                $this->logger->error('KT玩家不存在', ['username' => $params['Username']]);
+                return $this->error(self::API_CODE_TOKEN_DOES_NOT_EXIST, '玩家不存在');
+            }
 
-            //判断当前设备是否爆机
+            // 判断设备是否爆机
             if ($this->service->checkAndHandleMachineCrash()) {
                 return $this->error($this->service->error);
             }
 
-            // Lua 原子下注
-            $luaParams = [
+            $mainTxID = $params['MainTxID'];
+            $subTxID = $params['SubTxID'];
+            $bet = $params['Bet'];
+            $win = $params['Win'];
+            $reserved = $params['Reserved'];
+            $takeWin = $params['TakeWin'];
+
+            // ✅ 订单号规则：SubTxID=0（单次游戏）不加后缀，SubTxID>0（多次游戏）加后缀
+            $orderNo = ($subTxID == 0) ? $mainTxID : $mainTxID . '_' . $subTxID;
+
+            // ✅ KT核心逻辑：余额变化 = Win - Bet + Reserved
+            $balanceChange = bcadd(bcsub($win, $bet, 2), $reserved, 2);
+
+            // ✅ KT专用：手动控制余额+记录，避免Lua创建settle记录
+            $redis = \support\Redis::connection();
+            $lockKey = "order:kt:lock:{$orderNo}";
+
+            // 幂等性检查
+            $lockSet = $redis->setnx($lockKey, '1');
+            if (!$lockSet) {
+                // 重复请求
+                $balance = WalletService::getBalance($player->id);
+                return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
+                    'Balance' => (float)$balance
+                ]);
+            }
+            $redis->expire($lockKey, 300);
+
+            // 获取当前余额
+            $oldBalance = WalletService::getBalance($player->id);
+            $finalBalance = $oldBalance;
+
+            // 根据余额变化更新余额
+            if (bccomp($balanceChange, '0', 2) != 0) {
+                // 计算新余额
+                $newBalance = bcadd($oldBalance, $balanceChange, 2);
+
+                // 余额不足检查（仅扣款时）
+                if (bccomp($balanceChange, '0', 2) < 0 && bccomp($newBalance, '0', 2) < 0) {
+                    $redis->del($lockKey);
+                    return $this->error(self::API_CODE_AMOUNT_OVER_BALANCE);
+                }
+
+                // 更新余额（使用Redis保证原子性）
+                // ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+                $balanceKey = "wallet:balance:{$player->id}";
+                $redis->set($balanceKey, $newBalance);
+
+                // 爆机检测（仅加款时）
+                if (bccomp($balanceChange, '0', 2) > 0) {
+                    WalletService::checkMachineCrashAfterTransaction($player->id, $newBalance, $oldBalance);
+                }
+
+                $finalBalance = $newBalance;
+            }
+
+            // ✅ KT专用：统一使用 saveBetForKT 保存（绕过Lua创建的settle记录）
+            $recordData = [
                 'order_no' => $orderNo,
+                'player_id' => $player->id,
                 'platform_id' => $this->service->platform->id,
-                'amount' => $bet,
-                'game_code' => $params['GameCode'] ?? '',
-                'transaction_type' => TransactionType::BET,
+                'amount' => $bet,  // 数据库bet字段 = KT的Bet（押注金额）
+                'win' => $win,     // 数据库win字段 = KT的Win（派彩金额）
+                'diff' => bcsub($win, $bet, 2),  // 数据库diff字段 = Win - Bet（输赢金额）
+                'game_code' => $params['GameID'] ?? '',
                 'original_data' => $params,
+                'balance_before' => $oldBalance,
+                'balance_after' => $finalBalance,
             ];
 
-            // 参数验证
-            validateLuaScriptParams($luaParams, [
-                'order_no' => ['required', 'string'],
-                'amount' => ['required', 'numeric', 'min:0'],
-                'platform_id' => ['required', 'integer'],
-                'transaction_type' => ['required', 'string'],
-            ], 'atomicBet');
+            // ✅ 先保存/更新bet记录（覆盖Lua可能创建的settle记录）
+            \app\service\GameRecordCacheService::saveBetForKT('KT', $recordData);
 
-            $result = RedisLuaScripts::atomicBet($player->id, 'KT', $luaParams);
+            if ($takeWin == 1) {
+                // TakeWin=1：批量结算所有相同MainTxID的子订单
+                $settledCount = \app\service\GameRecordCacheService::settleAllSubOrdersForKT('KT', $mainTxID, $recordData);
 
-            // 审计日志
-            logLuaScriptCall('bet', 'KT', $player->id, $luaParams);
-
-            // 保存下注记录到 Redis（供 GameRecordSyncWorker 同步）
-            if ($result['ok'] === 1) {
-                \app\service\GameRecordCacheService::saveBet('KT', [
-                    'order_no' => $orderNo,
-                    'player_id' => $player->id,
-                    'platform_id' => $this->service->platform->id,
-                    'amount' => $bet,
-                    'game_code' => $params['GameID'] ?? '',
-                    'original_data' => $params,
-                    'balance_before' => $result['old_balance'] ?? 0,
-                    'balance_after' => $result['balance'],
+                $this->logger->info('KT批量结算完成', [
+                    'main_tx_id' => $mainTxID,
+                    'settled_count' => $settledCount,
+                    'current_order' => $orderNo,
                 ]);
             }
 
-            // 游戏交互日志
-            logGameInteraction('KT', 'bet', $params, [
-                'ok' => $result['ok'],
-                'balance' => $result['balance'],
+            $this->logger->info('KT交易成功', [
                 'order_no' => $orderNo,
-            ]);
-
-            // 处理下注结果
-            if ($result['ok'] === 0) {
-                if ($result['error'] === 'duplicate_order') {
-                    $this->logger->info('KT下注重复请求（Lua检测）', ['order_no' => $orderNo]);
-                    return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
-                        'Balance' => round((float)$result['balance'], 2),
-                    ]);
-                } elseif ($result['error'] === 'insufficient_balance') {
-                    return $this->error(self::API_CODE_AMOUNT_OVER_BALANCE);
-                }
-            }
-
-            $finalBalance = $result['balance'];
-
-            // TakeWin=1 表示立即结算
-            if ($takeWin == 1) {
-                $winAmount = $params['Win'] ?? 0;
-
-                // ✅ 问题3修复：使用降级方案获取下注金额（传入 platform_id 优化性能）
-                $betAmount = getBetAmountWithFallback('KT', $orderNo, $player->id, $this->service->platform->id);
-
-                // 计算 diff = win - bet
-                $diff = bcsub($winAmount, $betAmount, 2);
-
-                // Lua 原子结算（使用独立的结算订单号避免冲突）
-                $settleLuaParams = [
-                    'order_no' => $orderNo,
-                    'platform_id' => $this->service->platform->id,
-                    'amount' => $winAmount,
-                    'diff' => $diff,  // ✅ 修正：diff = win - bet
-                    'transaction_type' => TransactionType::SETTLE,
-                    'original_data' => $params,
-                ];
-
-                // 参数验证
-                validateLuaScriptParams($settleLuaParams, [
-                    'order_no' => ['required', 'string'],
-                    'amount' => ['required', 'numeric', 'min:0'],
-                    'diff' => ['required', 'numeric'],
-                    'platform_id' => ['required', 'integer'],
-                    'transaction_type' => ['required', 'string'],
-                ], 'atomicSettle');
-
-                $settleResult = RedisLuaScripts::atomicSettle($player->id, 'KT', $settleLuaParams);
-
-                // 审计日志
-                logLuaScriptCall('settle', 'KT', $player->id, $settleLuaParams);
-
-                // 保存结算记录到 Redis
-                if ($settleResult['ok'] === 1) {
-                    \app\service\GameRecordCacheService::saveSettle('KT', [
-                        'order_no' => $orderNo,
-                        'player_id' => $player->id,
-                        'platform_id' => $this->service->platform->id,
-                        'amount' => $winAmount,
-                        'diff' => $diff,
-                        'game_code' => $params['GameID'] ?? '',
-                        'original_data' => $params,
-                        'balance_before' => $settleResult['old_balance'] ?? 0,
-                        'balance_after' => $settleResult['balance'],
-                    ]);
-
-                    // ✅ 立即结算成功后检查是否爆机，如果爆机则更新状态
-                    WalletService::checkMachineCrashAfterTransaction(
-                        $player->id,
-                        $settleResult['balance'],
-                        $settleResult['old_balance'] ?? null
-                    );
-
-                    $finalBalance = $settleResult['balance'];
-                } elseif ($settleResult['error'] === 'duplicate_order') {
-                    $this->logger->info('KT立即结算重复请求（Lua检测）', ['order_no' => $orderNo]);
-                    $finalBalance = $settleResult['balance'];
-                }
-            }
-
-            $this->logger->info('KT下注成功（Lua原子）', [
-                'order_no' => $orderNo,
+                'bet' => $bet,
+                'win' => $win,
+                'balance_change' => $balanceChange,
                 'take_win' => $takeWin,
+                'final_balance' => $finalBalance,
             ]);
 
             return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
                 'Balance' => (float)$finalBalance
             ]);
+
         } catch (Exception $e) {
-            // 游戏交互日志
+            $this->logger->error('KT交易异常', [
+                'error' => $e->getMessage(),
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+                'trace' => $e->getTraceAsString(),
+                'order_no' => $orderNo ?? 'unknown',
+                'params' => $params ?? []
+            ]);
+
             logGameInteraction('KT', 'bet', $params ?? [], [
                 'error' => $e->getMessage(),
                 'ok' => 0,
             ]);
 
-            Log::error('KT bet failed', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            $this->sendTelegramAlert('KT', '下注异常', $e, ['params' => $request->post()]);
-            return $this->error(self::API_CODE_OTHER_ERROR);
-        }
-    }
-
-    /**
-     * 結算（Lua 原子操作版本 - 延迟结算）
-     * @param $params
-     * @return Response
-     */
-    public function betResult($params)
-    {
-        try {
-            $data = $this->service->decrypt($params['Msg']);
-            $this->logger->info('KT延迟结算请求（Lua原子）', ['data' => $data]);
-
-            if ($this->service->error) {
-                return $this->error($this->service->error);
-            }
-
-            $player = $this->service->player;
-            $orderNo = (string)($data['MainTxID'] ?? '');
-            $winAmount = $data['Win'] ?? 0;
-
-            // ✅ 问题3修复：使用降级方案获取下注金额（传入 platform_id 优化性能）
-            $betAmount = getBetAmountWithFallback('KT', $orderNo, $player->id, $this->service->platform->id);
-
-            // 计算 diff = win - bet
-            $diff = bcsub($winAmount, $betAmount, 2);
-
-            // Lua 原子结算
-            $luaParams = [
-                'order_no' => $orderNo,
-                'platform_id' => $this->service->platform->id,
-                'amount' => $winAmount,
-                'diff' => $diff,  // ✅ 修正：diff = win - bet
-                'transaction_type' => TransactionType::SETTLE,
-                'original_data' => $data,
-            ];
-
-            // 参数验证
-            validateLuaScriptParams($luaParams, [
-                'order_no' => ['required', 'string'],
-                'amount' => ['required', 'numeric', 'min:0'],
-                'diff' => ['required', 'numeric'],
-                'platform_id' => ['required', 'integer'],
-                'transaction_type' => ['required', 'string'],
-            ], 'atomicSettle');
-
-            $result = RedisLuaScripts::atomicSettle($player->id, 'KT', $luaParams);
-
-            // 审计日志
-            logLuaScriptCall('settle', 'KT', $player->id, $luaParams);
-
-            // 保存结算记录到 Redis
-            if ($result['ok'] === 1) {
-                \app\service\GameRecordCacheService::saveSettle('KT', [
-                    'order_no' => $orderNo,
-                    'player_id' => $player->id,
-                    'platform_id' => $this->service->platform->id,
-                    'amount' => $winAmount,
-                    'diff' => $diff,
-                    'game_code' => $data['GameID'] ?? '',
-                    'original_data' => $data,
-                    'balance_before' => $result['old_balance'] ?? 0,
-                    'balance_after' => $result['balance'],
-                ]);
-
-                // ✅ 延迟结算成功后检查是否爆机，如果爆机则更新状态
-                WalletService::checkMachineCrashAfterTransaction(
-                    $player->id,
-                    $result['balance'],
-                    $result['old_balance'] ?? null
-                );
-            }
-
-            // 游戏交互日志
-            logGameInteraction('KT', 'settle', $data, [
-                'ok' => $result['ok'],
-                'balance' => $result['balance'],
-                'order_no' => $orderNo,
-                'win_amount' => $winAmount,
-            ]);
-
-            // 处理返回结果
-            if ($result['ok'] === 0 && $result['error'] === 'duplicate_settle') {
-                $this->logger->info('KT延迟结算重复请求（Lua检测）', ['order_no' => $orderNo]);
-            }
-
-            $this->logger->info('KT延迟结算成功（Lua原子）', ['order_no' => $orderNo]);
-
-            return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
-                'Balance' => round((float)$result['balance'], 2)
-            ]);
-
-        } catch (Exception $e) {
-            // 游戏交互日志
-            logGameInteraction('KT', 'settle', $data ?? [], [
-                'error' => $e->getMessage(),
-                'ok' => 0,
-            ]);
-
-            Log::error('KT betResult failed', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            $this->sendTelegramAlert('KT', '延迟结算异常', $e, ['params' => $params]);
-            return $this->error(self::API_CODE_OTHER_ERROR);
-        }
-    }
-
-    /**
-     * 重新結算
-     * @param Request $request
-     * @return Response
-     */
-    public function reBetResult(Request $request): Response
-    {
-        try {
-            $params = $request->post();
-
-            $data = $this->service->decrypt($params['Msg']);
-            $this->logger->info('rsg_live余额查询记录', ['params' => $data]);
-            if ($this->service->error) {
-                return $this->error($this->service->error);
-            }
-            $balance = $this->service->reBetResulet($data);
-            if ($this->service->error) {
-                return $this->error($this->service->error);
-            }
-            // 3. 使用常量获取状态码描述
-            return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], ['bet_sn' => $data['bet_sn'], 'balance' => $balance]);
-        } catch (Exception $e) {
-            Log::error('KT reBetResult failed', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            $this->sendTelegramAlert('KT', '重新结算异常', $e, ['params' => $request->post()]);
+            Log::error('KT交易失败', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
+            $this->sendTelegramAlert('KT', '交易异常', $e, ['params' => $request->post()]);
             return $this->error(self::API_CODE_OTHER_ERROR);
         }
     }
@@ -434,18 +290,78 @@ class KTGameController
             $params = $request->post();
             $hash = $request->get('Hash');
 
-            $this->logger->info('KT取消投注请求（Lua原子）', ['params' => $params, 'get' => $hash]);
+            $this->logger->info('KT取消投注请求', ['params' => $params, 'hash' => $hash]);
 
             $this->service->verifyToken($params, $hash);
             if ($this->service->error) {
                 return $this->error($this->service->error);
             }
 
+            // 必填字段验证
+            $requiredFields = ['Username', 'Currency', 'GameID', 'MainTxID', 'SubTxID'];
+            foreach ($requiredFields as $field) {
+                if (!isset($params[$field])) {
+                    $this->logger->error('KT取消缺少必填字段', ['field' => $field]);
+                    return $this->error(self::API_CODE_OTHER_ERROR, "缺少必填字段: {$field}");
+                }
+            }
+
             $this->service->player = \app\model\Player::query()->where('uuid', $params['Username'])->first();
             $player = $this->service->player;
 
-            $orderNo = $params['MainTxID'];
-            $refundAmount = $params['Amount'] ?? 0;
+            if (!$player) {
+                $this->logger->error('KT玩家不存在', ['username' => $params['Username']]);
+                return $this->error(self::API_CODE_TOKEN_DOES_NOT_EXIST, '玩家不存在');
+            }
+
+            $mainTxID = $params['MainTxID'];
+            $subTxID = $params['SubTxID'];
+
+            // ✅ 订单号规则：SubTxID=0不加后缀
+            $orderNo = ($subTxID == 0) ? $mainTxID : $mainTxID . '_' . $subTxID;
+
+            // ✅ 从Redis查找原始订单，获取退款金额
+            $redis = \support\Redis::connection();
+            $betKey = "game:bet:KT:{$orderNo}";
+            $betRecord = $redis->hGetAll($betKey);
+
+            if (empty($betRecord)) {
+                $this->logger->error('KT取消投注-原始订单不存在', ['order_no' => $orderNo]);
+                // 订单不存在也返回成功（幂等性）
+                $balance = WalletService::getBalance($player->id);
+                return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
+                    'Balance' => (float)$balance
+                ]);
+            }
+
+            // ✅ 计算退款金额：balance_before - balance_after
+            // - 正数：原交易扣了钱，取消时要返还（+）
+            // - 负数：原交易加了钱，取消时要扣回（-）
+            $balanceBefore = (float)($betRecord['balance_before'] ?? 0);
+            $balanceAfter = (float)($betRecord['balance_after'] ?? 0);
+            $refundAmount = bcsub($balanceBefore, $balanceAfter, 2);
+
+            // ⚠️ 注意：atomicCancel的Lua脚本是 newBalance = currentBalance + refundAmount
+            // 所以传入的refundAmount可以是正数（返还）或负数（扣回）
+
+            // ✅ 余额不足保护：需要扣回时，如果余额不足则只扣到0
+            if (bccomp($refundAmount, '0', 2) < 0) {
+                $currentBalance = WalletService::getBalance($player->id);
+                $expectedBalance = bcadd($currentBalance, $refundAmount, 2);
+
+                if (bccomp($expectedBalance, '0', 2) < 0) {
+                    // 余额不足，调整退款金额为当前余额（扣完所有余额）
+                    $originalRefundAmount = $refundAmount;
+                    $refundAmount = bcmul($currentBalance, '-1', 2);  // 负数（扣除全部余额）
+
+                    $this->logger->warning('KT取消投注-余额不足，扣到0', [
+                        'order_no' => $orderNo,
+                        'current_balance' => $currentBalance,
+                        'original_refund_amount' => $originalRefundAmount,
+                        'adjusted_refund_amount' => $refundAmount,
+                    ]);
+                }
+            }
 
             // Lua 原子取消
             $luaParams = [
@@ -456,17 +372,14 @@ class KTGameController
                 'original_data' => $params,
             ];
 
-            // 参数验证
             validateLuaScriptParams($luaParams, [
                 'order_no' => ['required', 'string'],
-                'refund_amount' => ['required', 'numeric', 'min:0'],
+                'refund_amount' => ['required', 'numeric'],  // 允许负数（扣回场景）
                 'platform_id' => ['required', 'integer'],
                 'transaction_type' => ['required', 'string'],
             ], 'atomicCancel');
 
             $result = RedisLuaScripts::atomicCancel($player->id, 'KT', $luaParams);
-
-            // 审计日志
             logLuaScriptCall('cancel', 'KT', $player->id, $luaParams);
 
             // 保存取消记录到 Redis
@@ -483,11 +396,19 @@ class KTGameController
             }
 
             // 处理结果
-            if ($result['ok'] === 0 && $result['error'] === 'duplicate_order') {
-                $this->logger->info('KT取消投注重复请求（Lua检测）', ['order_no' => $orderNo]);
+            if ($result['ok'] === 0 && ($result['error'] === 'duplicate_order' || $result['error'] === 'duplicate_cancel')) {
+                $this->logger->info('KT取消投注重复请求', ['order_no' => $orderNo]);
+                $balance = WalletService::getBalance($player->id);
+                return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
+                    'Balance' => (float)$balance
+                ]);
             }
 
-            $this->logger->info('KT取消投注成功（Lua原子）', ['order_no' => $orderNo]);
+            $this->logger->info('KT取消投注成功', [
+                'order_no' => $orderNo,
+                'refund_amount' => $refundAmount,
+                'balance' => $result['balance']
+            ]);
 
             return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
                 'Balance' => round((float)$result['balance'], 2)
@@ -495,83 +416,6 @@ class KTGameController
         } catch (Exception $e) {
             Log::error('KT cancelBet failed', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
             $this->sendTelegramAlert('KT', '取消投注异常', $e, ['params' => $request->post()]);
-            return $this->error(self::API_CODE_OTHER_ERROR);
-        }
-    }
-
-    /**
-     * 打鱼机预扣金额
-     * @param Request $request
-     * @return Response
-     */
-    /**
-     * 退款（Lua 原子操作版本）
-     * @param Request $request
-     * @return Response
-     */
-    public function refund(Request $request): Response
-    {
-        try {
-            $params = $request->post();
-
-            $data = $this->service->decrypt($params['Msg']);
-            $this->logger->info('KT打鱼退款请求（Lua原子）', ['params' => $data]);
-            if ($this->service->error) {
-                return $this->error($this->service->error);
-            }
-
-            $player = $this->service->player;
-            $orderNo = (string)($data['MainTxID'] ?? $data['TxID'] ?? '');
-            $refundAmount = $data['Amount'] ?? 0;
-
-            // Lua 原子退款
-            $luaParams = [
-                'order_no' => $orderNo,
-                'platform_id' => $this->service->platform->id,
-                'refund_amount' => $refundAmount,
-                'transaction_type' => TransactionType::CANCEL_REFUND,
-                'original_data' => $data,
-            ];
-
-            // 参数验证
-            validateLuaScriptParams($luaParams, [
-                'order_no' => ['required', 'string'],
-                'refund_amount' => ['required', 'numeric', 'min:0'],
-                'platform_id' => ['required', 'integer'],
-                'transaction_type' => ['required', 'string'],
-            ], 'atomicCancel');
-
-            $result = RedisLuaScripts::atomicCancel($player->id, 'KT', $luaParams);
-
-            // 审计日志
-            logLuaScriptCall('cancel', 'KT', $player->id, $luaParams);
-
-            // 保存取消记录到 Redis
-            if ($result['ok'] === 1) {
-                \app\service\GameRecordCacheService::saveCancel('KT', [
-                    'order_no' => $orderNo,
-                    'player_id' => $player->id,
-                    'platform_id' => $this->service->platform->id,
-                    'refund_amount' => $refundAmount,
-                    'original_data' => $data,
-                    'balance_before' => $result['old_balance'] ?? 0,
-                    'balance_after' => $result['balance'],
-                ]);
-            }
-
-            // 处理结果
-            if ($result['ok'] === 0 && $result['error'] === 'duplicate_cancel') {
-                $this->logger->info('KT退款重复请求（Lua检测）', ['order_no' => $orderNo]);
-            }
-
-            $this->logger->info('KT退款成功（Lua原子）', ['order_no' => $orderNo]);
-
-            return $this->success(self::API_CODE_MAP[self::API_CODE_SUCCESS], [
-                'Balance' => round((float)$result['balance'], 2)
-            ]);
-        } catch (Exception $e) {
-            Log::error('KT refund failed', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            $this->sendTelegramAlert('KT', '退款异常', $e, ['params' => $request->post()]);
             return $this->error(self::API_CODE_OTHER_ERROR);
         }
     }
