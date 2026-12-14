@@ -70,6 +70,10 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         }
 
         if (! $response->ok()) {
+            if ($response->status() == 401) {
+                Cache::delete('gw_access_token');
+            }
+
             $this->log->error('接口請求失敗', [
                 'url' => $url,
                 'params' => $params,
