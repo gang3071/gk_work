@@ -54,7 +54,7 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
      * @return array|mixed
      * @throws GameException
      */
-    public function doCurl(string $path, array $params = [], $method = 'POST')
+    public function doCurl(string $path, array $params = [], string $method = 'POST', bool $retry = true)
     {
         $url = $this->config['api_domain'] . $this->path[$path];
 
@@ -72,6 +72,10 @@ class GWServiceInterface extends GameServiceFactory implements GameServiceInterf
         if (! $response->ok()) {
             if ($response->status() == 401) {
                 Cache::delete('gw_access_token');
+
+                if ($retry) {
+                    return self::doCurl($path, $params, $method, false);
+                }
             }
 
             $this->log->error('接口請求失敗', [
