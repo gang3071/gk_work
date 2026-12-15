@@ -643,8 +643,8 @@ class PlayerBehaviorService
                         $tag = 4;
                     } elseif (!empty($summary->player_created_at)
                         && (int)floor(abs($today->timestamp - Carbon::parse($summary->player_created_at, self::TZ)->startOfDay()->timestamp) / 86400) <= 7
-                        && (int)$summary->machine_cnt_30d === 0
-                        && (int)$summary->game_cnt_30d === 0) {
+                        && (int)$summary->machine_cnt_7d === 0
+                        && (int)$summary->game_cnt_7d === 0) {
                         $tag = 5;
                     }
 
