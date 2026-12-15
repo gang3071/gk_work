@@ -3,6 +3,7 @@
 namespace app\queue\redis\fast;
 
 use app\service\PlayerBetStatisticsService;
+use app\service\RedPacketWagerService;
 use Carbon\Carbon;
 use Exception;
 use support\Log;
@@ -119,6 +120,16 @@ class BetStatistics implements Consumer
             // ✅ 统计成功后立即删除去重标记，节省内存
             // 如果统计失败会抛异常进入 catch，不会执行到这里，保留标记用于重试
             $this->cleanupDuplicateFlag($data);
+
+            // 紅包牆：累積打碼機會（失敗不影響主統計流程）
+            try {
+                (new RedPacketWagerService())->handle($data);
+            } catch (\Throwable $e) {
+                $this->log->error('[BetStats] 紅包打碼機會處理失敗', [
+                    'player_id' => $data['player_id'] ?? null,
+                    'error'     => $e->getMessage(),
+                ]);
+            }
 
         } catch (Exception $e) {
             $this->log->error('[BetStats] 消费失败', [

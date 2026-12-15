@@ -151,13 +151,14 @@ class PlayGameRecord extends Model
             try {
                 // 投递到快速队列（使用 default 连接）
                 \Webman\RedisQueue\Client::send('bet-statistics', [
-                    'player_id' => $record->player_id,
-                    'stat_type' => 'game',
-                    'bet_amount' => $record->bet,
-                    'source' => $record->game_code ?? 'unknown',
+                    'player_id'           => $record->player_id,
+                    'stat_type'           => 'game',
+                    'bet_amount'          => $record->bet,
+                    'source'              => $record->game_code ?? 'unknown',
+                    'platform_id'         => $record->platform_id,
                     'play_game_record_id' => $record->id,
                     // ✅ 使用记录的创建时间（游戏实际发生时间）
-                    'created_at' => $record->created_at,
+                    'created_at'          => $record->created_at,
                 ]);
             } catch (\Throwable $e) {
                 // 队列投递失败不影响主业务
