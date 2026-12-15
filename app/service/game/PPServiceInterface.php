@@ -498,9 +498,23 @@ class PPServiceInterface extends GameServiceFactory implements GameServiceInterf
             $this->log->error('PP ' . $action . ' 请求异常', ['url' => $url, 'error' => $e->getMessage()]);
             throw new GameException(trans('system_busy', [], 'message'));
         }
-        $res = json_decode((string)$response->body(), true);
+        $rawBody = (string)$response->body();
+        $res = json_decode($rawBody, true);
         if (!is_array($res)) {
-            $this->log->error('PP ' . $action . ' 响应解析失败', ['url' => $url, 'body' => (string)$response->body()]);
+            $safeParams = $params;
+            if (isset($safeParams['secureLogin'])) {
+                $safeParams['secureLogin'] = substr((string)$safeParams['secureLogin'], 0, 3) . '***';
+            }
+            unset($safeParams['hash']);
+            $this->log->error('PP ' . $action . ' 响应解析失败', [
+                'url'            => $url,
+                'method'         => $method,
+                'request_params' => $safeParams,
+                'http_status'    => $response->status(),
+                'content_type'   => $response->header('Content-Type'),
+                'body_len'       => strlen($rawBody),
+                'body'           => substr($rawBody, 0, 2000),
+            ]);
             throw new GameException(trans('system_busy', [], 'message'));
         }
         return $res;
