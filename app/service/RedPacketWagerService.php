@@ -312,6 +312,28 @@ LUA;
                 'new_total_fen' => $newTotalFen,
             ]);
 
+            // 推送可用紅包機會數量變更 WebSocket 通知
+            try {
+                $available = Db::table('red_packet_chance')
+                    ->join('red_packet_activity as rpa', 'red_packet_chance.activity_id', '=', 'rpa.id')
+                    ->where('red_packet_chance.player_id', $playerId)
+                    ->where('red_packet_chance.is_used', 0)
+                    ->where('rpa.status', RedPacketActivity::STATUS_ACTIVE)
+                    ->count('red_packet_chance.id');
+
+                sendSocketMessage('player-' . $playerId, [
+                    'msg_type'          => 'red_packet_chances',
+                    'player_id'         => $playerId,
+                    'available_chances' => $available,
+                    'timestamp'         => time(),
+                ]);
+            } catch (\Throwable $e) {
+                $this->log->warning('[RedPacketWager] WebSocket 推送紅包機會更新失敗', [
+                    'player_id' => $playerId,
+                    'error'     => $e->getMessage(),
+                ]);
+            }
+
         } catch (\Throwable $e) {
             Db::rollBack();
 
