@@ -1241,6 +1241,14 @@ class GameRecordSyncWorker
      */
     private function syncRecordsFallback(array $records): array
     {
+        // ⚠️ 注意：此路徑不額外發送 bet-statistics。
+        // 批量路徑在 commit 前已發送統計訊息到 Redis 隊列；commit 失敗後那些訊息
+        // 仍留在隊列中等待消費，重複發送反而會造成打碼量雙計。
+        // 若批量發送也一同失敗（Redis 故障），此輪打碼量會遺漏，屬已知可接受邊界情況。
+        $this->log->warning('[Fallback] 批量同步失敗，回退逐條處理，bet-statistics 依賴批量路徑已入隊訊息', [
+            'record_count' => count($records),
+        ]);
+
         $synced = 0;
         $failed = 0;
 
