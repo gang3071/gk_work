@@ -176,8 +176,10 @@ LUA;
             ? max(self::WAGER_KEY_BUFFER, $endAtTs - time() + self::WAGER_KEY_BUFFER)
             : 86400 * 90; // 無截止日期活動保留 90 天
 
-        // 從 DB checkpoint 恢復（如 Redis key 丟失）
-        $checkpoint = $this->loadCheckpointFen($activityId, $playerId);
+        // 只有 Redis key 不存在（重啟/過期）時才查 DB checkpoint，避免每次打碼都查 DB
+        $wagerKey   = self::KEY_WAGER . "{$activityId}:{$playerId}";
+        $redis      = \support\Redis::connection()->client();
+        $checkpoint = $redis->exists($wagerKey) ? 0 : $this->loadCheckpointFen($activityId, $playerId);
 
         // Lua 原子累加
         [$earned, $newTotal] = $this->atomicAccumulate(
@@ -285,19 +287,22 @@ LUA;
 
     /**
      * 補發上次 DB 寫入失敗的 pending 機會
+     * 使用 Lua 腳本原子性地取出並清除計數，避免並發 worker 雙重補發
      */
     private function flushPending(int $activityId, int $playerId): void
     {
         $redis = \support\Redis::connection()->client();
         $key   = self::KEY_PENDING . "{$activityId}:{$playerId}";
 
-        $pending = intval($redis->get($key) ?: 0);
+        // 原子取出並置零：只有一個 worker 能拿到非零值
+        $pending = intval($redis->eval(
+            "local v = redis.call('GET', KEYS[1]); if v and tonumber(v) > 0 then redis.call('SET', KEYS[1], 0) return v else return 0 end",
+            [$key],
+            1
+        ) ?: 0);
         if ($pending <= 0) {
             return;
         }
-
-        // 先刪除 pending key，再嘗試發放（即使發放失敗也會重新存入 pending）
-        $redis->del($key);
 
         $this->log->info('[RedPacketWager] 補發 pending 機會', [
             'activity_id' => $activityId,
