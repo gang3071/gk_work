@@ -287,6 +287,20 @@ LUA;
         int $newTotalFen,
         int $thresholdFen
     ): void {
+        // 防止 endActivity() commit 後 60s 內仍有在途 handle() 插入孤兒 chance
+        // 快照讀足夠：只需在絕大多數情況下攔截，極小機率的競爭由業務容忍
+        $stillActive = RedPacketActivity::where('id', $activityId)
+            ->where('status', RedPacketActivity::STATUS_ACTIVE)
+            ->exists();
+        if (!$stillActive) {
+            $this->log->info('[RedPacketWager] 活動已結束，放棄本次機會發放', [
+                'activity_id' => $activityId,
+                'player_id'   => $playerId,
+                'count'       => $count,
+            ]);
+            return;
+        }
+
         try {
             Db::beginTransaction();
 
