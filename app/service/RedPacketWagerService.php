@@ -101,7 +101,6 @@ LUA;
         $betAmount = floatval($data['bet_amount']);
         $statType  = $data['stat_type'];
         $machineId = intval($data['machine_id'] ?? 0);
-        $platformId = intval($data['platform_id'] ?? 0);
 
         if ($betAmount <= 0) {
             return;
@@ -328,14 +327,13 @@ LUA;
                 'new_total_fen' => $newTotalFen,
             ]);
 
-            // 推送可用紅包機會數量變更 WebSocket 通知
+            // 推送可用紅包機會數量變更 WebSocket 通知（只統計本次活動的次數）
             try {
                 $available = Db::table('red_packet_chance')
-                    ->join('red_packet_activity as rpa', 'red_packet_chance.activity_id', '=', 'rpa.id')
-                    ->where('red_packet_chance.player_id', $playerId)
-                    ->where('red_packet_chance.is_used', 0)
-                    ->where('rpa.status', RedPacketActivity::STATUS_ACTIVE)
-                    ->count('red_packet_chance.id');
+                    ->where('activity_id', $activityId)
+                    ->where('player_id', $playerId)
+                    ->where('is_used', 0)
+                    ->count();
 
                 sendSocketMessage('player-' . $playerId, [
                     'msg_type'          => 'red_packet_chances',
