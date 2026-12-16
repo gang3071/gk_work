@@ -171,16 +171,20 @@ LUA;
                 continue; // 活動仍活躍，由 processActivity 內的 flushPending 處理
             }
             // 活動已不在活躍列表（已結束或被移除），補發 pending
+            // 只有補發成功（或無 pending 可補）才從 SET 移除；DB/Redis 失敗時保留，下次打碼再試
             try {
-                $this->flushPending($pendingActId, $playerId);
+                $succeeded = $this->flushPending($pendingActId, $playerId);
             } catch (\Throwable $e) {
+                $succeeded = false;
                 $this->log->error('[RedPacketWager] 補發已結束活動 pending 失敗', [
                     'activity_id' => $pendingActId,
                     'player_id'   => $playerId,
                     'error'       => $e->getMessage(),
                 ]);
             }
-            $redis->srem($actsKey, $pendingActId);
+            if ($succeeded) {
+                $redis->srem($actsKey, $pendingActId);
+            }
         }
     }
 
@@ -334,7 +338,11 @@ LUA;
      * 補發上次 DB 寫入失敗的 pending 機會
      * 使用 Lua 腳本原子性地取出並清除計數，避免並發 worker 雙重補發
      */
-    private function flushPending(int $activityId, int $playerId): void
+    /**
+     * 返回 true = 補發成功（或無 pending）；false = DB 失敗、pending 已還原
+     * 呼叫方須根據回傳值決定是否從 pending_acts SET 移除此活動
+     */
+    private function flushPending(int $activityId, int $playerId): bool
     {
         $redis = \support\Redis::connection()->client();
         $key   = self::KEY_PENDING . "{$activityId}:{$playerId}";
@@ -346,7 +354,7 @@ LUA;
             1
         ) ?: 0);
         if ($pending <= 0) {
-            return;
+            return true;
         }
 
         $this->log->info('[RedPacketWager] 補發 pending 機會', [
@@ -373,6 +381,7 @@ LUA;
             RedPacketActivity::where('id', $activityId)
                 ->increment('chance_issued_count', $pending);
             Db::commit();
+            return true;
         } catch (\Throwable $e) {
             Db::rollBack();
             // 重新存回 pending
@@ -383,6 +392,7 @@ LUA;
                 'player_id'   => $playerId,
                 'error'       => $e->getMessage(),
             ]);
+            return false;
         }
     }
 
