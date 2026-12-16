@@ -277,7 +277,7 @@ LUA;
 
             // 批量插入機會記錄
             $rows = [];
-            $now  = now()->toDateTimeString();
+            $now  = date('Y-m-d H:i:s');
             for ($i = 0; $i < $count; $i++) {
                 $rows[] = [
                     'activity_id' => $activityId,
@@ -388,7 +388,7 @@ LUA;
         try {
             Db::beginTransaction();
             $rows = [];
-            $now  = now()->toDateTimeString();
+            $now  = date('Y-m-d H:i:s');
             for ($i = 0; $i < $pending; $i++) {
                 $rows[] = [
                     'activity_id' => $activityId,
@@ -529,7 +529,6 @@ LUA;
         $activities = RedPacketActivity::where('department_id', $departmentId)
             ->where('status', RedPacketActivity::STATUS_ACTIVE)
             ->whereNotNull('generated_at')   // 未生成的活動不觸發機會
-            ->where(function ($q) { $q->whereNull('end_at')->orWhere('end_at', '>=', now()); })
             ->select(['id', 'wager_per_chance', 'end_at'])
             ->get()
             ->map(fn($a) => [
