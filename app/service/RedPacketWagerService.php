@@ -34,7 +34,8 @@ class RedPacketWagerService
     private const KEY_PLAYER  = 'gk_work:red_packet:player_info:';    // {player_id}
     private const KEY_MCATE   = 'gk_work:red_packet:machine_cate:';   // {machine_id}
     private const KEY_WAGER   = 'gk_work:red_packet:wager:';          // {activity_id}:{player_id}
-    private const KEY_PENDING = 'gk_work:red_packet:pending:';        // {activity_id}:{player_id}
+    private const KEY_PENDING      = 'gk_work:red_packet:pending:';       // {activity_id}:{player_id}
+    private const KEY_PENDING_ACTS = 'gk_work:red_packet:pending_acts:';  // {player_id} → SET of activity_ids
 
     // TTL（秒）
     private const TTL_ACTIVE  = 60;
@@ -140,6 +141,46 @@ LUA;
                     'error'       => $e->getMessage(),
                 ]);
             }
+        }
+
+        // 補發已結束活動的 pending 機會
+        // 正常流程只處理 active 活動；若活動在 DB 失敗後已結束，pending 無法透過
+        // processActivity 觸發，需在此補發，確保玩家不因活動結束而靜默損失機會
+        $this->flushEndedActivityPending($playerId, $activities);
+    }
+
+    /**
+     * 補發已結束活動的 pending 機會
+     * 只在玩家有過 pending 記錄時才查詢 Redis SET，正常路徑零額外開銷
+     */
+    private function flushEndedActivityPending(int $playerId, array $activeActivities): void
+    {
+        $redis   = \support\Redis::connection()->client();
+        $actsKey = self::KEY_PENDING_ACTS . $playerId;
+
+        $pendingActivityIds = $redis->smembers($actsKey) ?: [];
+        if (empty($pendingActivityIds)) {
+            return;
+        }
+
+        $activeIds = array_map('intval', array_column($activeActivities, 'id'));
+
+        foreach ($pendingActivityIds as $pendingActId) {
+            $pendingActId = intval($pendingActId);
+            if (in_array($pendingActId, $activeIds, true)) {
+                continue; // 活動仍活躍，由 processActivity 內的 flushPending 處理
+            }
+            // 活動已不在活躍列表（已結束或被移除），補發 pending
+            try {
+                $this->flushPending($pendingActId, $playerId);
+            } catch (\Throwable $e) {
+                $this->log->error('[RedPacketWager] 補發已結束活動 pending 失敗', [
+                    'activity_id' => $pendingActId,
+                    'player_id'   => $playerId,
+                    'error'       => $e->getMessage(),
+                ]);
+            }
+            $redis->srem($actsKey, $pendingActId);
         }
     }
 
@@ -275,6 +316,10 @@ LUA;
             $pendingKey = self::KEY_PENDING . "{$activityId}:{$playerId}";
             $redis->incrby($pendingKey, $count);
             $redis->expire($pendingKey, self::TTL_PENDING);
+            // 記錄此玩家在哪些活動有 pending，供活動結束後的 handle() 掃描補發
+            $actsKey = self::KEY_PENDING_ACTS . $playerId;
+            $redis->sadd($actsKey, $activityId);
+            $redis->expire($actsKey, self::TTL_PENDING);
 
             $this->log->error('[RedPacketWager] DB 寫入失敗，已存入 pending', [
                 'activity_id' => $activityId,
