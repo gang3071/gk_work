@@ -126,13 +126,15 @@ LUA;
         }
 
         $betFen = intval(round($betAmount * 100)); // 元 → 分
+        // 遊戲打碼：{ platform_id => amount } 明細，供按平台 scope 過濾使用
+        $platformAmounts = $data['platform_amounts'] ?? [];
 
         foreach ($activities as $activity) {
             try {
                 $this->processActivity(
                     $activity, $playerId, $betFen,
-                    $statType, $machineCateId, $platformId,
-                    $playerInfo['store_admin_id']
+                    $statType, $machineCateId,
+                    $playerInfo['store_admin_id'], $platformAmounts
                 );
             } catch (\Throwable $e) {
                 $this->log->error('[RedPacketWager] 處理活動失敗', [
@@ -191,13 +193,13 @@ LUA;
     // ── 私有方法 ──────────────────────────────────────────────────────────────
 
     private function processActivity(
-        array $activity,
-        int $playerId,
-        int $betFen,
+        array  $activity,
+        int    $playerId,
+        int    $betFen,
         string $statType,
-        int $machineCateId,
-        int $platformId,
-        int $storeAdminId
+        int    $machineCateId,
+        int    $storeAdminId,
+        array  $platformAmounts  // game 打碼時: { platform_id => amount }，machine 打碼時為空
     ): void {
         $activityId   = $activity['id'];
         $thresholdFen = intval(round($activity['wager_per_chance'] * 100));
@@ -206,10 +208,24 @@ LUA;
             return;
         }
 
-        // 範圍判斷
+        // 範圍判斷（門店 + 打碼類型）
         $scope = $this->getActivityScope($activityId);
-        if (!$this->isInScope($scope, $statType, $machineCateId, $platformId, $storeAdminId)) {
+        if (!$this->isInScope($scope, $statType, $machineCateId, $storeAdminId)) {
             return;
+        }
+
+        // 遊戲打碼 + 有平台 scope：只計入符合 scope 的平台金額
+        if ($statType === 'game' && !empty($scope['game_platform']) && !empty($platformAmounts)) {
+            $filteredFen = 0;
+            foreach ($platformAmounts as $pid => $amount) {
+                if (in_array(intval($pid), $scope['game_platform'], true)) {
+                    $filteredFen += intval(round(floatval($amount) * 100));
+                }
+            }
+            if ($filteredFen <= 0) {
+                return; // 本批次無符合平台的打碼
+            }
+            $betFen = $filteredFen;
         }
 
         // 先補發上次 DB 失敗的 pending 機會
@@ -426,17 +442,17 @@ LUA;
      * 規則：
      * - 無 scope 記錄 → 全部計入
      * - department scope → 玩家的 store_admin_id 必須在 ref_ids
-     * - machine_category scope → 機台打碼才受限；無此 scope 則機台打碼不計入
-     * - game_platform scope → 遊戲打碼才受限；無此 scope 則遊戲打碼不計入
+     * - 無來源 scope（machine_category / game_platform 皆無）→ 所有打碼類型計入
+     * - 有 machine_category scope → 機台打碼必須符合類別；無此 scope 則機台打碼不計入
+     * - 有 game_platform scope → 遊戲打碼計入，具體平台過濾由 processActivity() 透過 platform_amounts 完成
      */
     private function isInScope(
-        array $scope,
+        array  $scope,
         string $statType,
-        int $machineCateId,
-        int $platformId,
-        int $storeAdminId
+        int    $machineCateId,
+        int    $storeAdminId
     ): bool {
-        // 無 scope = 全部計入
+        // 無 scope 配置 → 全部計入
         if (empty($scope)) {
             return true;
         }
@@ -448,10 +464,16 @@ LUA;
             }
         }
 
+        // 未設定任何來源 scope → 所有打碼類型計入（UI 說明：不選 = 全部來源）
+        $hasMachineScope = !empty($scope['machine_category']);
+        $hasGameScope    = !empty($scope['game_platform']);
+        if (!$hasMachineScope && !$hasGameScope) {
+            return true;
+        }
+
         if ($statType === 'machine') {
-            // 有 machine_category scope 才允許機台打碼計入
-            if (empty($scope['machine_category'])) {
-                return false;
+            if (!$hasMachineScope) {
+                return false; // 只設定了遊戲 scope，機台打碼不計入
             }
             if ($machineCateId === 0 || !in_array($machineCateId, $scope['machine_category'], true)) {
                 return false;
@@ -460,13 +482,10 @@ LUA;
         }
 
         if ($statType === 'game') {
-            // 有 game_platform scope 才允許遊戲打碼計入
-            if (empty($scope['game_platform'])) {
-                return false;
+            if (!$hasGameScope) {
+                return false; // 只設定了機台 scope，遊戲打碼不計入
             }
-            if ($platformId === 0 || !in_array($platformId, $scope['game_platform'], true)) {
-                return false;
-            }
+            // 通過：具體平台過濾由 processActivity() 透過 platform_amounts 完成
             return true;
         }
 
