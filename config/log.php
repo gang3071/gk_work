@@ -804,6 +804,24 @@ $handlers = [
         ],
     ],
 
+    // 紅包牆打碼機會日誌
+    'red_packet_wager' => [
+        'handlers' => [
+            [
+                'class' => Monolog\Handler\RotatingFileHandler::class,
+                'constructor' => [
+                    runtime_path() . '/logs/red_packet_wager.log',
+                    7,
+                    Monolog\Logger::DEBUG,
+                ],
+                'formatter' => [
+                    'class' => Monolog\Formatter\LineFormatter::class,
+                    'constructor' => [null, 'Y-m-d H:i:s', true],
+                ],
+            ]
+        ],
+    ],
+
     // ✅ 打码量统计日志通道（2026-07-31）
     // 用于记录玩家打码量统计队列的消费情况
     'bet_statistics' => [
