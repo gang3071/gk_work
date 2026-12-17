@@ -11,7 +11,8 @@ use Illuminate\Database\Eloquent\SoftDeletes;
  * @property int    $id
  * @property int    $department_id
  * @property string $name
- * @property float  $wager_per_chance  每多少元打碼獲得 1 次機會
+ * @property float  $wager_per_chance     每多少元打碼獲得 1 次機會
+ * @property int    $max_pending_chances  玩家未使用次數上限（0=不限制）
  * @property int    $total_slots
  * @property int    $chance_issued_count
  * @property string $status            draft|active|ended

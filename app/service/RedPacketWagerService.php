@@ -247,7 +247,10 @@ LUA;
         );
 
         if ($earned > 0) {
-            $this->issueChances($activityId, $playerId, $earned, $newTotal, $thresholdFen);
+            $this->issueChances(
+                $activityId, $playerId, $earned, $newTotal, $thresholdFen,
+                intval($activity['max_pending_chances'] ?? 0)
+            );
         }
     }
 
@@ -285,7 +288,8 @@ LUA;
         int $playerId,
         int $count,
         int $newTotalFen,
-        int $thresholdFen
+        int $thresholdFen,
+        int $maxPendingChances = 0
     ): void {
         // 防止 endActivity() commit 後 60s 內仍有在途 handle() 插入孤兒 chance
         // 快照讀足夠：只需在絕大多數情況下攔截，極小機率的競爭由業務容忍
@@ -299,6 +303,28 @@ LUA;
                 'count'       => $count,
             ]);
             return;
+        }
+
+        // 未使用次數上限：0 = 不限制
+        if ($maxPendingChances > 0) {
+            $currentUnused = Db::table('red_packet_chance')
+                ->where('activity_id', $activityId)
+                ->where('player_id', $playerId)
+                ->where('is_used', 0)
+                ->count();
+
+            if ($currentUnused >= $maxPendingChances) {
+                $this->log->info('[RedPacketWager] 玩家未使用次數已達上限，跳過本次發放', [
+                    'activity_id'         => $activityId,
+                    'player_id'           => $playerId,
+                    'current_unused'      => $currentUnused,
+                    'max_pending_chances' => $maxPendingChances,
+                ]);
+                return;
+            }
+
+            // 避免超過上限：只發放剩餘可用的額度
+            $count = min($count, $maxPendingChances - $currentUnused);
         }
 
         try {
@@ -560,12 +586,13 @@ LUA;
         $activities = RedPacketActivity::where('department_id', $departmentId)
             ->where('status', RedPacketActivity::STATUS_ACTIVE)
             ->whereNotNull('generated_at')   // 未生成的活動不觸發機會
-            ->select(['id', 'wager_per_chance', 'end_at'])
+            ->select(['id', 'wager_per_chance', 'max_pending_chances', 'end_at'])
             ->get()
             ->map(fn($a) => [
-                'id'               => $a->id,
-                'wager_per_chance' => floatval($a->wager_per_chance),
-                'end_at_ts'        => $a->end_at ? strtotime($a->end_at) : 0,
+                'id'                   => $a->id,
+                'wager_per_chance'     => floatval($a->wager_per_chance),
+                'max_pending_chances'  => intval($a->max_pending_chances ?? 0),
+                'end_at_ts'            => $a->end_at ? strtotime($a->end_at) : 0,
             ])
             ->toArray();
 
