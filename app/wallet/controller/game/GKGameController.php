@@ -116,6 +116,7 @@ class GKGameController
 
             $player = $this->service->player;
             $orderNo = $params['remitno'];  // 局號
+            $note = json_decode($params['note'] ?? '{}', true) ?? [];
 
             if (! empty($params['withdrawal'])) {
                 // 下注
@@ -216,7 +217,7 @@ class GKGameController
                     'order_no' => $orderNo,
                     'platform_id' => $this->service->platform->id,
                     'amount' => $amount,
-                    'diff' => $amount,
+                    'diff' => $diff,
                     'game_code' => $params['gameID'] ?? $note['gameName'] ?? '',
                     'transaction_type' => TransactionType::SETTLE,
                     'original_data' => $params
