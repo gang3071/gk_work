@@ -228,27 +228,16 @@ class GamePlatformProxyController
     {
         try {
             $player = $this->getPlayer($request);
-            // [PP-TRACE] 客户端入口（gk_api 代理转发）
-            Log::info('[PP-TRACE] client enterGame begin', [
-                'host' => gethostname(),
-                'x_player_id' => (string)$request->header('X-Player-Id', ''),
-                'has_auth_header' => $request->header('Authorization', '') !== '',
-                'player_id' => $player->id ?? null,
-                'game_id' => $request->post('game_id', $request->get('game_id', null)),
-            ]);
             if (empty($player)) {
-                // [PP-TRACE]
-                Log::warning('[PP-TRACE] client enterGame: player not resolved', [
-                    'host' => gethostname(),
-                    'x_player_id' => (string)$request->header('X-Player-Id', ''),
-                ]);
                 return $this->fail('玩家未登录或登录已过期');
             }
 
             $data = $request->all();
 
             $validator = v::key('game_id',
-                v::stringType()->notEmpty()->setName('游戏ID'));
+                v::stringType()->notEmpty()->setName('游戏ID'))
+                // 横竖屏进入方式（1=横式 2=直式），不传维持原本机制
+                ->key('display_mode', v::intVal()->setName('显示模式'), false);
 
             try {
                 $validator->assert($data);
@@ -298,18 +287,13 @@ class GamePlatformProxyController
             $gameService = GameServiceFactory::createService(strtoupper($game->gamePlatform->code), $player);
             $gameUrl = $gameService->gameLogin($game, $lang);
 
+            // 按平台处理游戏地址返回（横竖屏变量：request 传参优先，未传参取游戏配置）
+            $gameUrl = $this->appendDisplayModeToGameUrl($gameUrl, $game->gamePlatform->code, $game, $data['display_mode'] ?? null);
+
             Log::info('Player enter game', [
                 'player_id' => $player->id,
                 'game_id' => $game->id,
                 'platform' => $game->gamePlatform->code,
-            ]);
-            // [PP-TRACE] 完整进入游戏 URL（含 PP 会话参数，用于与 admin 入口逐段对比；排查完随 [PP-TRACE] 清理）
-            Log::info('[PP-TRACE] client enterGame OK', [
-                'host' => gethostname(),
-                'player_id' => $player->id,
-                'game_id' => $game->id,
-                'platform' => $game->gamePlatform->code,
-                'url' => (string)$gameUrl,
             ]);
 
             return $this->success([
@@ -324,6 +308,67 @@ class GamePlatformProxyController
                 'platform' => $game->gamePlatform->code ?? null,
             ]);
         }
+    }
+
+    /**
+     * 按平台处理进入游戏返回的游戏地址（横竖屏参数）
+     *
+     * 横竖判断：request 带 display_mode 传参时按传参；未传参时取游戏配置的
+     * 展示模式（game.display_mode）判断。各平台按自己的约定处理游戏地址；
+     * 无法判断横/竖（如展示模式为"全部"）或未适配的平台维持原本机制（地址不变）。
+     *
+     * @param string $gameUrl 游戏地址
+     * @param string $platformCode 平台代码
+     * @param Game $game 游戏配置（display_mode 作为未传参时的横竖判断依据）
+     * @param mixed $displayMode request 传入的显示模式（1=横式 2=直式），未传时取游戏配置
+     * @return string
+     */
+    protected function appendDisplayModeToGameUrl(string $gameUrl, string $platformCode, Game $game, $displayMode): string
+    {
+        // request 未传 display_mode：取游戏配置的展示模式判断横/竖
+        if (!is_numeric($displayMode)) {
+            $displayMode = $game->display_mode;
+        }
+
+        // 仅判断横/竖进入，具体 URL 变量约定由各平台分支决定
+        $isLandscape = match ((int)$displayMode) {
+            Game::DISPLAY_MODE_LANDSCAPE => true,
+            Game::DISPLAY_MODE_PORTRAIT => false,
+            default => null,
+        };
+        if ($isLandscape === null) {
+            return $gameUrl;
+        }
+
+        // 各平台返回处理（后续平台在此增加 case，各自约定自己的 URL 变量），目前只有 GK 平台需要处理
+        switch (strtoupper((string)$platformCode)) {
+            case 'GK':
+                // GK 约定：網址列帶變數 isHorizontal，横式=true 直式=false
+                return $this->appendQueryToUrl($gameUrl, 'isHorizontal', $isLandscape ? 'true' : 'false');
+            default:
+                // 其它平台暂不处理，维持原本机制
+                return $gameUrl;
+        }
+    }
+
+    /**
+     * 给游戏地址追加查询变量（自动处理 ?/& 分隔符与 #hash 片段）
+     *
+     * @param string $url 游戏地址
+     * @param string $name 变量名
+     * @param string $value 变量值
+     * @return string
+     */
+    protected function appendQueryToUrl(string $url, string $name, string $value): string
+    {
+        // 先摘掉 hash 片段，保证查询变量拼在正确位置
+        $fragment = '';
+        if (($pos = strpos($url, '#')) !== false) {
+            $fragment = substr($url, $pos);
+            $url = substr($url, 0, $pos);
+        }
+        $separator = strpos($url, '?') === false ? '?' : '&';
+        return $url . $separator . $name . '=' . $value . $fragment;
     }
 
     /**
