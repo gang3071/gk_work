@@ -228,27 +228,16 @@ class GamePlatformProxyController
     {
         try {
             $player = $this->getPlayer($request);
-            // [PP-TRACE] 客户端入口（gk_api 代理转发）
-            Log::info('[PP-TRACE] client enterGame begin', [
-                'host' => gethostname(),
-                'x_player_id' => (string)$request->header('X-Player-Id', ''),
-                'has_auth_header' => $request->header('Authorization', '') !== '',
-                'player_id' => $player->id ?? null,
-                'game_id' => $request->post('game_id', $request->get('game_id', null)),
-            ]);
             if (empty($player)) {
-                // [PP-TRACE]
-                Log::warning('[PP-TRACE] client enterGame: player not resolved', [
-                    'host' => gethostname(),
-                    'x_player_id' => (string)$request->header('X-Player-Id', ''),
-                ]);
                 return $this->fail('玩家未登录或登录已过期');
             }
 
             $data = $request->all();
 
             $validator = v::key('game_id',
-                v::stringType()->notEmpty()->setName('游戏ID'));
+                v::stringType()->notEmpty()->setName('游戏ID'))
+                // 横竖屏进入方式（1=横式 2=直式），不传维持原本机制
+                ->key('display_mode', v::intVal()->setName('显示模式'), false);
 
             try {
                 $validator->assert($data);
@@ -298,18 +287,13 @@ class GamePlatformProxyController
             $gameService = GameServiceFactory::createService(strtoupper($game->gamePlatform->code), $player);
             $gameUrl = $gameService->gameLogin($game, $lang);
 
+            // 按平台处理游戏地址返回（request 带 display_mode 时追加 isHorizontal 横竖屏变量）
+            $gameUrl = $this->appendDisplayModeToGameUrl($gameUrl, $game->gamePlatform->code, $data['display_mode'] ?? null);
+
             Log::info('Player enter game', [
                 'player_id' => $player->id,
                 'game_id' => $game->id,
                 'platform' => $game->gamePlatform->code,
-            ]);
-            // [PP-TRACE] 完整进入游戏 URL（含 PP 会话参数，用于与 admin 入口逐段对比；排查完随 [PP-TRACE] 清理）
-            Log::info('[PP-TRACE] client enterGame OK', [
-                'host' => gethostname(),
-                'player_id' => $player->id,
-                'game_id' => $game->id,
-                'platform' => $game->gamePlatform->code,
-                'url' => (string)$gameUrl,
             ]);
 
             return $this->success([
@@ -324,6 +308,65 @@ class GamePlatformProxyController
                 'platform' => $game->gamePlatform->code ?? null,
             ]);
         }
+    }
+
+    /**
+     * 按平台处理进入游戏返回的游戏地址（横竖屏参数）
+     *
+     * request 带 display_mode 传参时判断横/竖进入，各平台按自己的约定处理
+     * 游戏地址；不带 display_mode / 未适配的平台维持原本机制（地址不变）。
+     *
+     * @param string $gameUrl 游戏地址
+     * @param string $platformCode 平台代码
+     * @param mixed $displayMode request 传入的显示模式（1=横式 2=直式）
+     * @return string
+     */
+    protected function appendDisplayModeToGameUrl(string $gameUrl, string $platformCode, $displayMode): string
+    {
+        // 不带 display_mode 传参：维持原本机制
+        if (!is_numeric($displayMode)) {
+            return $gameUrl;
+        }
+
+        // 仅判断横/竖进入，具体 URL 变量约定由各平台分支决定
+        $isLandscape = match ((int)$displayMode) {
+            Game::DISPLAY_MODE_LANDSCAPE => true,
+            Game::DISPLAY_MODE_PORTRAIT => false,
+            default => null,
+        };
+        if ($isLandscape === null) {
+            return $gameUrl;
+        }
+
+        // 各平台返回处理（后续平台在此增加 case，各自约定自己的 URL 变量），目前只有 GK 平台需要处理
+        switch (strtoupper((string)$platformCode)) {
+            case 'GK':
+                // GK 约定：網址列帶變數 isHorizontal，横式=true 直式=false
+                return $this->appendQueryToUrl($gameUrl, 'isHorizontal', $isLandscape ? 'true' : 'false');
+            default:
+                // 其它平台暂不处理，维持原本机制
+                return $gameUrl;
+        }
+    }
+
+    /**
+     * 给游戏地址追加查询变量（自动处理 ?/& 分隔符与 #hash 片段）
+     *
+     * @param string $url 游戏地址
+     * @param string $name 变量名
+     * @param string $value 变量值
+     * @return string
+     */
+    protected function appendQueryToUrl(string $url, string $name, string $value): string
+    {
+        // 先摘掉 hash 片段，保证查询变量拼在正确位置
+        $fragment = '';
+        if (($pos = strpos($url, '#')) !== false) {
+            $fragment = substr($url, $pos);
+            $url = substr($url, 0, $pos);
+        }
+        $separator = strpos($url, '?') === false ? '?' : '&';
+        return $url . $separator . $name . '=' . $value . $fragment;
     }
 
     /**
