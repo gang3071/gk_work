@@ -287,8 +287,8 @@ class GamePlatformProxyController
             $gameService = GameServiceFactory::createService(strtoupper($game->gamePlatform->code), $player);
             $gameUrl = $gameService->gameLogin($game, $lang);
 
-            // 按平台处理游戏地址返回（request 带 display_mode 时追加 isHorizontal 横竖屏变量）
-            $gameUrl = $this->appendDisplayModeToGameUrl($gameUrl, $game->gamePlatform->code, $data['display_mode'] ?? null);
+            // 按平台处理游戏地址返回（横竖屏变量：request 传参优先，未传参取游戏配置）
+            $gameUrl = $this->appendDisplayModeToGameUrl($gameUrl, $game->gamePlatform->code, $game, $data['display_mode'] ?? null);
 
             Log::info('Player enter game', [
                 'player_id' => $player->id,
@@ -313,19 +313,21 @@ class GamePlatformProxyController
     /**
      * 按平台处理进入游戏返回的游戏地址（横竖屏参数）
      *
-     * request 带 display_mode 传参时判断横/竖进入，各平台按自己的约定处理
-     * 游戏地址；不带 display_mode / 未适配的平台维持原本机制（地址不变）。
+     * 横竖判断：request 带 display_mode 传参时按传参；未传参时取游戏配置的
+     * 展示模式（game.display_mode）判断。各平台按自己的约定处理游戏地址；
+     * 无法判断横/竖（如展示模式为"全部"）或未适配的平台维持原本机制（地址不变）。
      *
      * @param string $gameUrl 游戏地址
      * @param string $platformCode 平台代码
-     * @param mixed $displayMode request 传入的显示模式（1=横式 2=直式）
+     * @param Game $game 游戏配置（display_mode 作为未传参时的横竖判断依据）
+     * @param mixed $displayMode request 传入的显示模式（1=横式 2=直式），未传时取游戏配置
      * @return string
      */
-    protected function appendDisplayModeToGameUrl(string $gameUrl, string $platformCode, $displayMode): string
+    protected function appendDisplayModeToGameUrl(string $gameUrl, string $platformCode, Game $game, $displayMode): string
     {
-        // 不带 display_mode 传参：维持原本机制
+        // request 未传 display_mode：取游戏配置的展示模式判断横/竖
         if (!is_numeric($displayMode)) {
-            return $gameUrl;
+            $displayMode = $game->display_mode;
         }
 
         // 仅判断横/竖进入，具体 URL 变量约定由各平台分支决定
