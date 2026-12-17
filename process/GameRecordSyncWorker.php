@@ -302,7 +302,7 @@ class GameRecordSyncWorker
                 // 真人：DG, RSGLIVE, SA, TNINE
                 $fastSettlePlatforms = [
                     'RSG', 'RSGLIVE', 'MT', 'ATG', 'ATG2', 'ATG3', 'O8', 'STM', 'HS',  // O8及其供应商
-                    'BTG', 'SP', 'KT', 'DG', 'SA', 'TNINE', 'TNINE_SLOT', 'QT', 'GK'
+                    'BTG', 'SP', 'KT', 'DG', 'SA', 'TNINE', 'TNINE_SLOT', 'QT', 'GK', 'AS', 'PP'
                 ];
                 $isFastSettle = in_array($platform, $fastSettlePlatforms);
 
