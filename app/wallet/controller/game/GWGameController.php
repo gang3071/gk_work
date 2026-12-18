@@ -241,7 +241,7 @@ class GWGameController
                 'order_no' => $orderNo,
                 'platform_id' => $this->service->platform->id,
                 'amount' => $amount,
-                'diff' => $amount,
+                'diff' => $diff,
                 'game_code' => $body['enname'],
                 'transaction_type' => TransactionType::SETTLE,
                 'original_data' => $body
