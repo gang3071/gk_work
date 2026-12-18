@@ -207,6 +207,11 @@ LUA;
             return;
         }
 
+        // 快取命中時 end_at 可能在 TTL 內剛好到期，做秒級校驗
+        if ($activity['end_at_ts'] > 0 && time() > $activity['end_at_ts']) {
+            return;
+        }
+
         // 範圍判斷（門店 + 打碼類型）
         $scope = $this->getActivityScope($activityId);
         if (!$this->isInScope($scope, $statType, $machineCateId, $storeAdminId)) {
@@ -586,6 +591,9 @@ LUA;
         $activities = RedPacketActivity::where('department_id', $departmentId)
             ->where('status', RedPacketActivity::STATUS_ACTIVE)
             ->whereNotNull('generated_at')   // 未生成的活動不觸發機會
+            ->where(function ($q) {          // 截止時間未到（或無截止時間）
+                $q->whereNull('end_at')->orWhere('end_at', '>', now());
+            })
             ->select(['id', 'wager_per_chance', 'max_pending_chances', 'end_at'])
             ->get()
             ->map(fn($a) => [
