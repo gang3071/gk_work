@@ -76,6 +76,7 @@ use yzh52521\WebmanLock\Locker;
  * @property int $keeping_user_id 保留玩家ID
  * @property int $last_keep_at 最后进入保留时间
  * @property int $lottery_record_id 本次开奖记录ID（临时状态，存 Redis）
+ * @property int $lottery_score 开奖过程中累积的最后非零得分（跨心跳帧持久化，供 handleLotteryEnd 使用）
  *
  * @package app\service\machine
  * @author Claude Code
@@ -192,6 +193,7 @@ class SongOfflineJackpot extends MachineServices implements BaseMachine
             $this->cacheDataKey . '_keeping_user_id',// 保留玩家ID
             $this->cacheDataKey . '_last_keep_at',   // 最后进入保留时间
             $this->cacheDataKey . '_lottery_record_id',    // 本次开奖记录ID（防止中断后更新错记录）
+            $this->cacheDataKey . '_lottery_score',         // 开奖过程中最后一个非零得分（跨心跳帧持久化，供 handleLotteryEnd 使用）
             $this->cacheDataKey . '_washed_point',          // WASH_ZERO 回覆的实际下分数（跨进程通信用）
         ];
 
