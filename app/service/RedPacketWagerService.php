@@ -592,7 +592,7 @@ LUA;
             ->where('status', RedPacketActivity::STATUS_ACTIVE)
             ->whereNotNull('generated_at')   // 未生成的活動不觸發機會
             ->where(function ($q) {          // 截止時間未到（或無截止時間）
-                $q->whereNull('end_at')->orWhere('end_at', '>', now());
+                $q->whereNull('end_at')->orWhere('end_at', '>', date('Y-m-d H:i:s'));
             })
             ->select(['id', 'wager_per_chance', 'max_pending_chances', 'end_at'])
             ->get()
