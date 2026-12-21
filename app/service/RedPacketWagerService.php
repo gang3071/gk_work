@@ -591,6 +591,9 @@ LUA;
         $activities = RedPacketActivity::where('department_id', $departmentId)
             ->where('status', RedPacketActivity::STATUS_ACTIVE)
             ->whereNotNull('generated_at')   // 未生成的活動不觸發機會
+            ->where(function ($q) {          // 開始時間已到（或無開始時間）；對應前端「打碼未開始」狀態
+                $q->whereNull('start_at')->orWhere('start_at', '<=', date('Y-m-d H:i:s'));
+            })
             ->where(function ($q) {          // 截止時間未到（或無截止時間）
                 $q->whereNull('end_at')->orWhere('end_at', '>', date('Y-m-d H:i:s'));
             })
