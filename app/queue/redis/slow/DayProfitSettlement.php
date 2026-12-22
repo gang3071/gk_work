@@ -35,6 +35,8 @@ class DayProfitSettlement implements Consumer
                 PlayerDeliveryRecord::TYPE_MODIFIED_AMOUNT_DEDUCT,
                 PlayerDeliveryRecord::TYPE_REGISTER_PRESENT,
                 PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS,
+                PlayerDeliveryRecord::TYPE_LOTTERY_TICKET_REWARD, // ⭐ 摸奖券中奖奖励
+                PlayerDeliveryRecord::TYPE_RED_PACKET_REWARD, // ⭐ 红包墙奖励
                 PlayerDeliveryRecord::TYPE_MACHINE_UP,
                 PlayerDeliveryRecord::TYPE_MACHINE_DOWN,
                 PlayerDeliveryRecord::TYPE_RECHARGE,
@@ -45,7 +47,7 @@ class DayProfitSettlement implements Consumer
                 SUM(CASE WHEN `type` = " . PlayerDeliveryRecord::TYPE_MODIFIED_AMOUNT_ADD . " THEN `amount` ELSE 0 END) AS admin_add_amount,
                 SUM(CASE WHEN `type` = " . PlayerDeliveryRecord::TYPE_MODIFIED_AMOUNT_DEDUCT . " THEN `amount` ELSE 0 END) AS admin_deduct_amount,
                 SUM(CASE WHEN `type` = " . PlayerDeliveryRecord::TYPE_REGISTER_PRESENT . " THEN `amount` ELSE 0 END) AS present_amount,
-                SUM(CASE WHEN `type` = " . PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS . " THEN `amount` ELSE 0 END) AS bonus_amount,
+                SUM(CASE WHEN `type` IN (" . PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS . "," . PlayerDeliveryRecord::TYPE_LOTTERY_TICKET_REWARD . "," . PlayerDeliveryRecord::TYPE_RED_PACKET_REWARD . ") THEN `amount` ELSE 0 END) AS bonus_amount,
                 SUM(CASE WHEN `type` = " . PlayerDeliveryRecord::TYPE_MACHINE_UP . " THEN `amount`
                          WHEN `type` = " . PlayerDeliveryRecord::TYPE_REFUND . " AND `source` = 'machine_open_failed_refund' THEN -`amount`
                          ELSE 0 END) AS machine_up_amount,

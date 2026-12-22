@@ -80,6 +80,7 @@ class PlayerDeliveryRecord extends Model
     const TYPE_PREPAY = 31; //预扣金额
     const TYPE_REFUND = 32; //退款
     const TYPE_LOTTERY_TICKET_REWARD = 33; // ⭐ 摸奖券中奖奖励 (支出类型)
+    const TYPE_RED_PACKET_REWARD = 41; // ⭐ 红包墙奖励 (支出类型)
 
     protected $fillable = [
         'player_id',

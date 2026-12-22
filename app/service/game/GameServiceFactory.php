@@ -47,6 +47,7 @@ class GameServiceFactory
     const TYPE_AS = 'AS'; // AS电子
     const TYPE_PP = 'PP'; // Pragmatic Play
     const TYPE_GK = 'GK'; // GK
+    const TYPE_GW = 'GW'; // GW
 
     /** @var Player $player */
     public $player;
@@ -122,6 +123,8 @@ class GameServiceFactory
                 return new PPServiceInterface($player);
             case self::TYPE_AS:
                 return new ASServiceInterface($player);
+            case self::TYPE_GW:
+                return new GWServiceInterface($player);
             default:
                 throw new Exception("未知的游戏服务类型: $type");
         }

@@ -166,7 +166,7 @@ class DeviceIp extends Model
      */
     public function updateLastUsedAt(): bool
     {
-        $this->last_used_at = now();
+        $this->last_used_at = date('Y-m-d H:i:s');
         return $this->save();
     }
 

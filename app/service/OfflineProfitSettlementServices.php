@@ -98,7 +98,7 @@ class OfflineProfitSettlementServices
                         sum(IF(player_delivery_record.type = ' . PlayerDeliveryRecord::TYPE_PRESENT_OUT . ', player_delivery_record.amount, 0)) as total_out,
                         sum(IF(player_delivery_record.type = ' . PlayerDeliveryRecord::TYPE_MACHINE . ', player_delivery_record.amount, 0)) as total_point,
                         sum(IF(player_delivery_record.type = ' . PlayerDeliveryRecord::TYPE_LOTTERY . ', player_delivery_record.amount, 0)) as total_lottery,
-                        sum(IF(player_delivery_record.type IN (' . PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS . ',' . PlayerDeliveryRecord::TYPE_LOTTERY_TICKET_REWARD . '), player_delivery_record.amount, 0)) as total_activity
+                        sum(IF(player_delivery_record.type IN (' . PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS . ',' . PlayerDeliveryRecord::TYPE_LOTTERY_TICKET_REWARD . ',' . PlayerDeliveryRecord::TYPE_RED_PACKET_REWARD . '), player_delivery_record.amount, 0)) as total_activity
                     ')
                     ->groupBy('player.recommend_id', 'player_promoter.ratio')
                     ->get();
@@ -161,7 +161,7 @@ class OfflineProfitSettlementServices
                     sum(IF(type = ' . PlayerDeliveryRecord::TYPE_PRESENT_OUT . ', amount, 0)) as total_out,
                     sum(IF(type = ' . PlayerDeliveryRecord::TYPE_MACHINE . ', amount, 0)) as total_point,
                     sum(IF(type = ' . PlayerDeliveryRecord::TYPE_LOTTERY . ', amount, 0)) as total_lottery,
-                    sum(IF(type IN (' . PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS . ',' . PlayerDeliveryRecord::TYPE_LOTTERY_TICKET_REWARD . '), amount, 0)) as total_activity
+                    sum(IF(type IN (' . PlayerDeliveryRecord::TYPE_ACTIVITY_BONUS . ',' . PlayerDeliveryRecord::TYPE_LOTTERY_TICKET_REWARD . ',' . PlayerDeliveryRecord::TYPE_RED_PACKET_REWARD . '), amount, 0)) as total_activity
                 ')->first();
                 $presentInAmount = bcadd(0, $totalData['total_in'] ?? 0, 2);
                 $machinePutPoint = bcadd(0, $totalData['total_point'] ?? 0, 2);
