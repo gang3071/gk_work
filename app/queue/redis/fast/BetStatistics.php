@@ -138,6 +138,9 @@ class BetStatistics implements Consumer
                 'trace' => $e->getTraceAsString(),
             ]);
 
+            // 重试前必须清除去重标记，否则 isDuplicate() 拦截重试消息导致统计永久丢失
+            $this->cleanupDuplicateFlag($data);
+
             // 抛出异常触发重试（webman/redis-queue 会自动重试）
             throw $e;
         }

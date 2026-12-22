@@ -436,56 +436,68 @@ LUA;
         exit(1);
     }
 
-    // 2. 更新 Redis 余额（派彩加入余额）
-    if ($winAmountCents > 0) {
-        $newBalanceCents = $redis->incrBy($balanceKey, $winAmountCents);
-        echo "  Redis 余额更新：{$balanceCents} 分 → {$newBalanceCents} 分（+" . $winAmountCents . " 分）\n";
-    } else {
-        $newBalanceCents = $balanceCents;
-        echo "  Redis 余额：无需变更（派彩为 0，玩家已输掉下注）\n";
-    }
+    $newBalanceCents = $balanceCents;
+    $settled         = false;
 
-    // 3. 直接更新数据库（含 balance_after 快照）
-    $newWin       = $winAmountFloat;
-    $newDiff      = round($winAmountFloat - $betAmountDb, 2);
-    $balanceAfter = round($newBalanceCents / 100, 2);
+    try {
+        // 2. 更新 Redis 余额（派彩加入余额）
+        if ($winAmountCents > 0) {
+            $newBalanceCents = $redis->incrBy($balanceKey, $winAmountCents);
+            echo "  Redis 余额更新：{$balanceCents} 分 → {$newBalanceCents} 分（+" . $winAmountCents . " 分）\n";
+        } else {
+            echo "  Redis 余额：无需变更（派彩为 0，玩家已输掉下注）\n";
+        }
 
-    $updateStmt = $pdo->prepare("
-        UPDATE play_game_record
-        SET
-            settlement_status  = 1,
-            win                = ?,
-            diff               = ?,
-            balance_after      = ?,
-            action_at          = NOW(),
-            platform_action_at = NOW(),
-            updated_at         = NOW(),
-            action_data        = ?
-        WHERE order_no = ?
-          AND settlement_status = 0
-    ");
-    $affected = $updateStmt->execute([$newWin, $newDiff, $balanceAfter, $actionData, $orderNo]);
-    $rows     = $updateStmt->rowCount();
+        // 3. 直接更新数据库（含 balance_after 快照）
+        $newWin       = $winAmountFloat;
+        $newDiff      = round($winAmountFloat - $betAmountDb, 2);
+        $balanceAfter = round($newBalanceCents / 100, 2);
 
-    if (!$affected || $rows === 0) {
-        // 结算失败，回滚 Redis 余额后释放锁
+        $updateStmt = $pdo->prepare("
+            UPDATE play_game_record
+            SET
+                settlement_status  = 1,
+                win                = ?,
+                diff               = ?,
+                balance_after      = ?,
+                action_at          = NOW(),
+                platform_action_at = NOW(),
+                updated_at         = NOW(),
+                action_data        = ?
+            WHERE order_no = ?
+              AND settlement_status = 0
+        ");
+        $updateStmt->execute([$newWin, $newDiff, $balanceAfter, $actionData, $orderNo]);
+        $rows = $updateStmt->rowCount();
+
+        if ($rows === 0) {
+            throw new RuntimeException("数据库更新 0 行（可能已被其他进程结算）");
+        }
+
+        $settled = true;
+
+        echo green("✅ 数据库直接更新成功（{$rows} 条）\n");
+        echo "   win           : {$newWin} 元\n";
+        echo "   diff          : {$newDiff} 元\n";
+        echo "   balance_after : {$balanceAfter} 元\n";
+        echo "   余额（Redis）  : " . number_format($newBalanceCents / 100, 2) . " 元\n";
+
+    } catch (Throwable $e) {
+        // 任何异常（PDO/Redis/RuntimeException）都回滚余额
         if ($winAmountCents > 0) {
             $redis->decrBy($balanceKey, $winAmountCents);
             echo yellow("  已回滚 Redis 余额\n");
         }
-        $redis->del($lockKey);
-        echo red("❌ 数据库更新失败（可能已被其他进程结算）\n\n");
+        echo red("❌ 结算失败：" . $e->getMessage() . "\n\n");
         exit(1);
+    } finally {
+        // 无论成败都释放锁
+        $redis->del($lockKey);
     }
 
-    // 释放锁
-    $redis->del($lockKey);
-
-    echo green("✅ 数据库直接更新成功（{$rows} 条）\n");
-    echo "   win           : {$newWin} 元\n";
-    echo "   diff          : {$newDiff} 元\n";
-    echo "   balance_after : {$balanceAfter} 元\n";
-    echo "   余额（Redis）  : " . number_format($newBalanceCents / 100, 2) . " 元\n";
+    if (!$settled) {
+        exit(1);
+    }
 
     // 3. 投递打码量 + 积分队列（SyncWorker 不参与此路径，需要手动触发）
     if ($betAmountDb > 0) {

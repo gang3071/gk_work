@@ -212,6 +212,11 @@ LUA;
             return;
         }
 
+        // 先補發上次 DB 失敗的 pending 機會
+        // ⚠️ 必须在 scope 检查之前执行：活动 scope 收紧后当前打码可能过滤，
+        //    但历史 pending 机会仍应补发，不能因 scope 变化而永久丢失。
+        $this->flushPending($activityId, $playerId);
+
         // 範圍判斷（門店 + 打碼類型）
         $scope = $this->getActivityScope($activityId);
         if (!$this->isInScope($scope, $statType, $machineCateId, $storeAdminId)) {
@@ -219,7 +224,11 @@ LUA;
         }
 
         // 遊戲打碼 + 有平台 scope：只計入符合 scope 的平台金額
-        if ($statType === 'game' && !empty($scope['game_platform']) && !empty($platformAmounts)) {
+        if ($statType === 'game' && !empty($scope['game_platform'])) {
+            // platform_amounts 缺失时无法判断来源平台，直接拒绝计入（不能放行全量）
+            if (empty($platformAmounts)) {
+                return;
+            }
             $filteredFen = 0;
             foreach ($platformAmounts as $pid => $amount) {
                 if (in_array(intval($pid), $scope['game_platform'], true)) {
@@ -231,9 +240,6 @@ LUA;
             }
             $betFen = $filteredFen;
         }
-
-        // 先補發上次 DB 失敗的 pending 機會
-        $this->flushPending($activityId, $playerId);
 
         // 計算 wager key TTL
         $endAtTs = $activity['end_at_ts'];
