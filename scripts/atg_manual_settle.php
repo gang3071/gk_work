@@ -445,12 +445,13 @@ LUA;
     $updateStmt = $pdo->prepare("
         UPDATE play_game_record
         SET
-            settlement_status = 1,
-            win               = ?,
-            diff              = ?,
-            action_at         = NOW(),
-            updated_at        = NOW(),
-            action_data       = ?
+            settlement_status  = 1,
+            win                = ?,
+            diff               = ?,
+            action_at          = NOW(),
+            platform_action_at = NOW(),
+            updated_at         = NOW(),
+            action_data        = ?
         WHERE order_no = ?
           AND settlement_status = 0
     ");
