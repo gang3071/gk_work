@@ -371,7 +371,7 @@ LUA;
         $nowStr,            // ARGV[9]
         $platform,          // ARGV[10]
         $orderNo,           // ARGV[11]
-        $dbRecord->game_code ?? ($redisBet['game_code'] ?? ''), // ARGV[12]
+        ($dbRecord ? $dbRecord->game_code : null) ?? ($redisBet['game_code'] ?? ''), // ARGV[12]
         $allowDuplicate,    // ARGV[13] 允许重复结算
     ];
 
@@ -428,7 +428,15 @@ LUA;
         exit(0);
     }
 
-    // 1. 更新 Redis 余额（派彩加入余额）
+    // 1. 分布式锁（防止并发双重结算）
+    $lockKey = "order:settle:lock:{$orderNo}";
+    $locked  = $redis->set($lockKey, 1, ['NX', 'EX' => 30]);
+    if (!$locked) {
+        echo red("❌ 订单正在被其他进程处理，请稍后重试\n\n");
+        exit(1);
+    }
+
+    // 2. 更新 Redis 余额（派彩加入余额）
     if ($winAmountCents > 0) {
         $newBalanceCents = $redis->incrBy($balanceKey, $winAmountCents);
         echo "  Redis 余额更新：{$balanceCents} 分 → {$newBalanceCents} 分（+" . $winAmountCents . " 分）\n";
@@ -437,7 +445,7 @@ LUA;
         echo "  Redis 余额：无需变更（派彩为 0，玩家已输掉下注）\n";
     }
 
-    // 2. 直接更新数据库
+    // 3. 直接更新数据库（含 balance_after 快照）
     $newWin       = $winAmountFloat;
     $newDiff      = round($winAmountFloat - $betAmountDb, 2);
     $balanceAfter = round($newBalanceCents / 100, 2);
@@ -448,6 +456,7 @@ LUA;
             settlement_status  = 1,
             win                = ?,
             diff               = ?,
+            balance_after      = ?,
             action_at          = NOW(),
             platform_action_at = NOW(),
             updated_at         = NOW(),
@@ -455,23 +464,28 @@ LUA;
         WHERE order_no = ?
           AND settlement_status = 0
     ");
-    $affected = $updateStmt->execute([$newWin, $newDiff, $actionData, $orderNo]);
+    $affected = $updateStmt->execute([$newWin, $newDiff, $balanceAfter, $actionData, $orderNo]);
     $rows     = $updateStmt->rowCount();
 
     if (!$affected || $rows === 0) {
-        // 结算失败，需要回滚 Redis 余额
+        // 结算失败，回滚 Redis 余额后释放锁
         if ($winAmountCents > 0) {
             $redis->decrBy($balanceKey, $winAmountCents);
             echo yellow("  已回滚 Redis 余额\n");
         }
+        $redis->del($lockKey);
         echo red("❌ 数据库更新失败（可能已被其他进程结算）\n\n");
         exit(1);
     }
 
+    // 释放锁
+    $redis->del($lockKey);
+
     echo green("✅ 数据库直接更新成功（{$rows} 条）\n");
-    echo "   win  : {$newWin} 元\n";
-    echo "   diff : {$newDiff} 元\n";
-    echo "   余额 : " . number_format($newBalanceCents / 100, 2) . " 元（Redis 已更新）\n";
+    echo "   win           : {$newWin} 元\n";
+    echo "   diff          : {$newDiff} 元\n";
+    echo "   balance_after : {$balanceAfter} 元\n";
+    echo "   余额（Redis）  : " . number_format($newBalanceCents / 100, 2) . " 元\n";
 
     // 3. 投递打码量 + 积分队列（SyncWorker 不参与此路径，需要手动触发）
     if ($betAmountDb > 0) {

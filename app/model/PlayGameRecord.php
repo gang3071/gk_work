@@ -154,10 +154,10 @@ class PlayGameRecord extends Model
                     'player_id'           => $record->player_id,
                     'stat_type'           => 'game',
                     'bet_amount'          => $record->bet,
+                    'platform_amounts'    => [$record->platform_id => $record->bet], // 供红包墙按厂商过滤
                     'source'              => $record->game_code ?? 'unknown',
                     'platform_id'         => $record->platform_id,
                     'play_game_record_id' => $record->id,
-                    // ✅ 使用记录的创建时间（游戏实际发生时间）
                     'created_at'          => $record->created_at,
                 ]);
             } catch (\Throwable $e) {
