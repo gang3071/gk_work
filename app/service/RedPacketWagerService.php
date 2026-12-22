@@ -236,6 +236,9 @@ LUA;
             $betFen = $filteredFen;
         }
 
+        // 先補發上次 DB 失敗的 pending 機會
+        $this->flushPending($activityId, $playerId);
+
         // 計算 wager key TTL
         $endAtTs = $activity['end_at_ts'];
         $ttl = $endAtTs > 0
