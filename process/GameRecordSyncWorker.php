@@ -740,13 +740,14 @@ class GameRecordSyncWorker
 
                 // 发送打码量统计队列
                 \Webman\RedisQueue\Client::send('bet-statistics', [
-                    'player_id' => $groupData['player_id'],
-                    'stat_type' => 'game',
-                    'bet_amount' => $groupData['bet_amount'],
-                    'source' => 'batch_' . count(array_unique($groupData['game_codes'])) . '_games',  // 标识批量
-                    'created_at' => $groupData['created_at'],
-                    'batch_count' => $groupData['count'],  // 记录合并的记录数
-                    'batch_id' => $batchId,  // ✅ 批次唯一标识（用于去重）
+                    'player_id'       => $groupData['player_id'],
+                    'stat_type'       => 'game',
+                    'bet_amount'      => $groupData['bet_amount'],
+                    'platform_amounts' => $groupData['platform_amounts'],  // 供红包墙按厂商过滤打码量
+                    'source'          => 'batch_' . count(array_unique($groupData['game_codes'])) . '_games',
+                    'created_at'      => $groupData['created_at'],
+                    'batch_count'     => $groupData['count'],
+                    'batch_id'        => $batchId,
                 ]);
 
                 // ✅ 新增：同时发送积分队列（跨项目投递到 gk_api）

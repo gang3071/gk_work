@@ -497,6 +497,7 @@ LUA;
             'player_id'           => $playerId,
             'stat_type'           => 'game',
             'bet_amount'          => $betAmountDb,
+            'platform_amounts'    => [$platformId => $betAmountDb],  // 供红包墙按厂商过滤打码量
             'source'              => 'atg_manual_settle',
             'created_at'          => $createdAt,
             'batch_count'         => 1,
