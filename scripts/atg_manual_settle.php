@@ -132,7 +132,7 @@ $stmt = $pdo->prepare("
         pgr.settlement_status,
         pgr.created_at,
         pgr.action_at,
-        p.username,
+        p.account,
         gp.code AS platform_code
     FROM play_game_record pgr
     LEFT JOIN player p ON p.id = pgr.player_id
@@ -162,7 +162,7 @@ if (!$dbRecord) {
 } else {
     $statusMap = [0 => red('未结算'), 1 => green('已结算'), 2 => yellow('已取消')];
     echo "  ID           : {$dbRecord->id}\n";
-    echo "  玩家         : [{$dbRecord->player_id}] {$dbRecord->username}\n";
+    echo "  玩家         : [{$dbRecord->player_id}] {$dbRecord->account}\n";
     echo "  游戏平台     : {$dbRecord->platform_code}\n";
     echo "  游戏代码     : {$dbRecord->game_code}\n";
     echo "  下注（元）   : " . bold(number_format((float)$dbRecord->bet, 2)) . "\n";
