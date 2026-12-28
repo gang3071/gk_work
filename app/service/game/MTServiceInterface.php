@@ -60,6 +60,19 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
     }
 
     /**
+     * 获取MT平台唯一user_id（添加前缀避免全平台冲突）
+     *
+     * MT平台设计：user_id在所有代理商之间是全局唯一的
+     * 解决方案：添加system_code前缀确保唯一性
+     *
+     * @return string 格式：{system_code}_{player_uuid}
+     */
+    private function getMTUserId(): string
+    {
+        return $this->config['system_code'] . '_' . $this->player->uuid;
+    }
+
+    /**
      * 组装请求
      * @param string $url
      * @param array $params
@@ -114,7 +127,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'system_code' => $this->config['system_code'],
             'web_id' => $this->getWebId(),
-            'user_id' => $this->player->uuid,
+            'user_id' => $this->getMTUserId(),
             'balance' => $data['amount'] ?? 0,
             'transfer_id' => $orderId
         ];
@@ -147,7 +160,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
             $playerGamePlatform->player_id = $this->player->id;
             $playerGamePlatform->platform_id = $this->platform->id;
             $playerGamePlatform->player_name = $this->player->name;
-            $playerGamePlatform->player_code = $this->player->uuid;
+            $playerGamePlatform->player_code = $this->getMTUserId();  // ✅ 保持与MT平台一致
             $playerGamePlatform->web_id = $this->getWebId();
             $playerGamePlatform->save();
         }
@@ -166,7 +179,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'system_code' => $this->config['system_code'],
             'web_id' => $this->getWebId(),
-            'user_id' => $this->player->uuid,
+            'user_id' => $this->getMTUserId(),  // ✅ 使用带前缀的唯一ID
             'user_name' => !empty($this->player->name) ? $this->player->name : $this->player->uuid,
             'currency' => $this->currency[$this->player->currency],
         ];
@@ -192,7 +205,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'system_code' => $this->config['system_code'],
             'web_id' => $this->getWebId(),
-            'user_id' => $this->player->uuid,
+            'user_id' => $this->getMTUserId(),
             'language' => $this->lang[$data['lang']],
         ];
         $res = $this->doCurl($this->apiDomain . '/Player/GetURLToken', $params);
@@ -218,7 +231,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'system_code' => $this->config['system_code'],
             'web_id' => $this->getWebId(),
-            'user_id' => $this->player->uuid,
+            'user_id' => $this->getMTUserId(),
             'balance' => !empty($data['amount']) ? (float)$data['amount'] : 0,
             'transfer_id' => $orderId
         ];
@@ -248,7 +261,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'system_code' => $this->config['system_code'],
             'web_id' => $this->getWebId(),
-            'user_id' => $this->player->uuid,
+            'user_id' => $this->getMTUserId(),
         ];
         $res = $this->doCurl($this->apiDomain . '/Player/GetBalance', $params);
         if ($res['code'] != '00000') {
@@ -285,6 +298,38 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
     }
 
     /**
+     * 按 sn（order_no）查询单笔注单，用于补单场景
+     * @param string $sn        数据库中存储的 order_no
+     * @param int    $orderTime 订单时间戳（Unix），用于构造查询窗口
+     * @return array|null       找到则返回原始注单数组，否则 null
+     * @throws GameException
+     */
+    public function queryTransactionBySn(string $sn, int $orderTime): ?array
+    {
+        // 以订单时间为中心各取 5 分钟（MT 支持最大 24 小时，建议 10 分钟）
+        $sDate  = date('Y-m-d H:i:s', $orderTime - 300);
+        $eDate  = date('Y-m-d H:i:s', $orderTime + 300);
+        $params = [
+            'system_code' => $this->config['system_code'],
+            'web_id'      => $this->config['web_id'],
+            'start_time'  => $sDate,
+            'end_time'    => $eDate,
+            'page'        => 1,
+            'page_size'   => 100,
+        ];
+        $res = $this->doCurl($this->apiDomain . '/Report/GetBetRecord', $params);
+        if (($res['code'] ?? '') !== '00000') {
+            throw new GameException($res['message'] ?? 'MT API error', 0);
+        }
+        foreach ((array)($res['data']['list'] ?? []) as $item) {
+            if (($item['sn'] ?? '') === $sn) {
+                return $item;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 取得區間內遊戲紀錄
      * @return array
      * @throws Exception
@@ -300,8 +345,10 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
                 $currentPage = $data['current_page'];
                 if ($data['list']) {
                     foreach ($data['list'] as $item) {
+                        // 🎯 提取真实 UUID
+                        $playerUuid = $this->extractPlayerUuid($item['user_id']);
                         /** @var Player $player */
-                        $player = Player::withTrashed()->where('uuid', $item['user_id'])->first();
+                        $player = Player::withTrashed()->where('uuid', $playerUuid)->first();
                         $list[] = [
                             'player_id' => $player->id,
                             'parent_player_id' => $player->recommend_id ?? 0,
@@ -324,8 +371,10 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
                         $nextData = $this->getGameHistories($page);
                         if ($nextData['list']) {
                             foreach ($nextData['list'] as $item) {
+                                // 🎯 提取真实 UUID
+                                $playerUuid = $this->extractPlayerUuid($item['user_id']);
                                 /** @var Player $player */
-                                $player = Player::withTrashed()->where('uuid', $item['user_id'])->first();
+                                $player = Player::withTrashed()->where('uuid', $playerUuid)->first();
                                 $list[] = [
                                     'player_id' => $player->id,
                                     'parent_player_id' => $player->recommend_id ?? 0,
@@ -374,7 +423,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         $params = [
             'system_code' => $this->config['system_code'],
             'web_id' => $this->getWebId(),
-            'user_id' => $this->player->uuid,
+            'user_id' => $this->getMTUserId(),
             'language' => $this->lang[$lang],
         ];
         $res = $this->doCurl($this->apiDomain . '/Player/GetURLToken', $params);
@@ -472,6 +521,24 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         throw new \RuntimeException('平台不支持 gift() 功能');
     }
 
+    /**
+     * 从MT平台user_id中提取真实的玩家uuid
+     *
+     * MT平台传入的user_id格式：{system_code}_{uuid}
+     * 例如：yjbmt_29 → 29
+     *
+     * @param string $mtUserId MT平台的user_id
+     * @return string 玩家的真实uuid
+     */
+    private function extractPlayerUuid(string $mtUserId): string
+    {
+        // 如果包含下划线，去掉前缀
+        if (str_contains($mtUserId, '_')) {
+            return substr($mtUserId, strpos($mtUserId, '_') + 1);
+        }
+        // 兼容旧格式（无前缀）
+        return $mtUserId;
+    }
 
     /**
      * 解密数据
@@ -488,12 +555,16 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         if (empty($data)) {
             return $this->error = MtGameController::API_CODE_DECRYPT_ERROR;
         }
-
         if (empty($data['system_code']) || $data['system_code'] != $this->config['system_code']) {
             return $this->error = MtGameController::API_CODE_INVALID_PARAM;
         }
 
-        $player = Player::query()->where('uuid', $data['user_id'])->first();
+        // 🎯 MT平台user_id格式：{system_code}_{uuid}，需要提取真实uuid
+        // 例如：yjbmt_29 → 29
+        $playerUuid = $this->extractPlayerUuid($data['user_id']);
+
+        // 使用缓存减少数据库查询
+        $player = \app\service\PlayerCacheService::getByUuid($playerUuid);
 
         if (!$player) {
             return $this->error = MtGameController::API_CODE_PLAYER_NOT_EXIST;
