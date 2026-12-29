@@ -1741,6 +1741,20 @@ function machineWash(
                 break;
         }
 
+        // 轉數獎勵活動：棄台/下分/換台時結束當局 Session（累計轉數歸零）
+        try {
+            $spinEndReason = in_array($path, ['leave', 'switch'], true)
+                ? \app\model\PlayerSpinSession::END_REASON_LEAVE
+                : \app\model\PlayerSpinSession::END_REASON_DOWN;
+            \app\service\SpinRewardService::endSession($machine, $player->id, $spinEndReason);
+        } catch (\Throwable $spinEndError) {
+            \support\Log::warning('SpinRewardService::endSession（machineWash）失敗', [
+                'machine_id' => $machine->id,
+                'player_id'  => $player->id,
+                'error'      => $spinEndError->getMessage(),
+            ]);
+        }
+
         // 清理消息缓存
         LotteryServices::clearNoticeCache($player->id, $machine->id);
 
@@ -4283,6 +4297,17 @@ if (!function_exists('resetMachineTrans')) {
         } catch (\Exception $e) {
             DB::rollback();
             throw new Exception($e->getMessage());
+        }
+
+        // 轉數獎勵活動：強制踢台視為棄台，結束當局 Session（累計轉數歸零）
+        try {
+            \app\service\SpinRewardService::endSession($machine, $player->id, \app\model\PlayerSpinSession::END_REASON_LEAVE);
+        } catch (\Throwable $spinEndError) {
+            \support\Log::warning('SpinRewardService::endSession（resetMachineTrans）失敗', [
+                'machine_id' => $machine->id,
+                'player_id'  => $player->id,
+                'error'      => $spinEndError->getMessage(),
+            ]);
         }
 
         return true;
