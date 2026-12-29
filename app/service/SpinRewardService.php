@@ -7,7 +7,6 @@ use app\model\Machine;
 use app\model\MachineSpinActivity;
 use app\model\Player;
 use app\model\PlayerDeliveryRecord;
-use app\model\PlayerMoneyEditLog;
 use app\model\PlayerPoints;
 use app\model\PlayerPointsRecord;
 use app\model\PlayerSpinRewardRecord;
@@ -555,7 +554,7 @@ class SpinRewardService
             }
 
             $nowStr = date('Y-m-d H:i:s');
-            // DB 事務提交後才加款並寫入錢包／帳變紀錄
+            // 餘額獎勵比照紅包牆：DB 事務提交後才加款並寫入帳變紀錄
             $record = PlayerSpinRewardRecord::create([
                 'player_id'          => $playerId,
                 'activity_id'        => (int)$session['activity_id'],
@@ -607,7 +606,7 @@ class SpinRewardService
             }
         }
 
-        // 錢包加款與帳變／贈送紀錄必須在 DB 事務提交後才執行，
+        // 錢包加款與帳變紀錄必須在 DB 事務提交後才執行，
         // 避免 DB 後續 rollback 時 Redis 餘額已增加、WS 已推播但 DB 沒有紀錄。
         if ($issueBalance) {
             try {
@@ -722,7 +721,7 @@ class SpinRewardService
 
     /**
      * 發放餘額（於 issueCycleReward 的 DB 事務提交後執行，比照紅包牆 issueBalance：
-     * 先由 WalletService 原子加款，再寫入錢包異動與帳變紀錄）
+     * 先由 WalletService 原子加款，再寫入帳變紀錄）
      */
     private static function addBalanceAfterCommit(
         int $playerId,
@@ -759,25 +758,11 @@ class SpinRewardService
         ];
 
         try {
-            $log = new PlayerMoneyEditLog();
-            $log->player_id     = $playerId;
-            $log->department_id = (int)($player->department_id ?? 0);
-            $log->type          = PlayerMoneyEditLog::TYPE_INCREASE;
-            $log->action        = PlayerMoneyEditLog::SPIN_REWARD;
-            $log->tradeno       = $tradeno;
-            $log->currency      = $player->currency ?? 'TWD';
-            $log->money         = $amount;
-            $log->inmoney       = $amount;
-            $log->remark        = $remark;
-            $log->user_id       = 0;
-            $log->user_name     = 'system';
-            $log->save();
-
             $delivery = new PlayerDeliveryRecord();
             $delivery->player_id     = $playerId;
             $delivery->department_id = (int)($player->department_id ?? 0);
-            $delivery->target        = $log->getTable();
-            $delivery->target_id     = (int)$log->id;
+            $delivery->target        = 'player_spin_reward_record';
+            $delivery->target_id     = $recordId;
             $delivery->type          = PlayerDeliveryRecord::TYPE_SPIN_REWARD;
             $delivery->source        = 'spin_activity';
             $delivery->amount        = $amount;
@@ -795,7 +780,7 @@ class SpinRewardService
                 ]);
             }
         } catch (Throwable $e) {
-            // 錢包已於 Redis 加款成功，但帳變／贈送紀錄寫入失敗，記錄 critical 供人工補救
+            // 錢包已於 Redis 加款成功，但帳變紀錄寫入失敗，記錄 critical 供人工補救
             Log::critical('SpinRewardService::addBalanceAfterCommit 餘額已入帳但紀錄寫入失敗（需人工處理）', [
                 'player_id'  => $playerId,
                 'record_id'  => $recordId,
