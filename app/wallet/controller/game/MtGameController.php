@@ -7,6 +7,7 @@ use app\model\Player;
 use app\service\game\GameServiceFactory;
 use app\service\game\GameServiceInterface;
 use app\service\game\SingleWalletServiceInterface;
+use app\service\PlayerCacheService;
 use app\service\RedisLuaScripts;
 use Exception;
 use support\Log;
@@ -70,6 +71,25 @@ class MtGameController
     }
 
     /**
+     * 从MT平台user_id中提取真实的玩家uuid
+     *
+     * MT平台传入的user_id格式：{system_code}_{uuid}
+     * 例如：yjbmt_29 → 29
+     *
+     * @param string $mtUserId MT平台的user_id
+     * @return string 玩家的真实uuid
+     */
+    private function extractPlayerUuid(string $mtUserId): string
+    {
+        // 如果包含下划线，去掉前缀
+        if (str_contains($mtUserId, '_')) {
+            return substr($mtUserId, strpos($mtUserId, '_') + 1);
+        }
+        // 兼容旧格式（无前缀）
+        return $mtUserId;
+    }
+
+    /**
      * 获取玩家钱包
      * @param Request $request
      * @return Response
@@ -129,7 +149,7 @@ class MtGameController
             }
 
             // 3. 查询玩家
-            $player = Player::where('uuid', $data['user_id'])->first();
+            $player = PlayerCacheService::getByUuid($this->extractPlayerUuid($data['user_id']));
             if (!$player) {
                 return $this->error(self::API_CODE_PLAYER_NOT_EXIST);
             }
@@ -254,7 +274,7 @@ class MtGameController
             }
 
             // 3. 查询玩家
-            $player = Player::where('uuid', $data['user_id'])->first();
+            $player = PlayerCacheService::getByUuid($this->extractPlayerUuid($data['user_id']));
             if (!$player) {
                 return $this->error(self::API_CODE_PLAYER_NOT_EXIST);
             }
@@ -363,7 +383,7 @@ class MtGameController
             }
 
             // 3. 查询玩家
-            $player = Player::where('uuid', $data['user_id'])->first();
+            $player = PlayerCacheService::getByUuid($this->extractPlayerUuid($data['user_id']));
             if (!$player) {
                 return $this->error(self::API_CODE_PLAYER_NOT_EXIST);
             }
@@ -491,7 +511,7 @@ class MtGameController
             }
 
             // 3. 查询玩家
-            $player = Player::where('uuid', $data['user_id'])->first();
+            $player = PlayerCacheService::getByUuid($this->extractPlayerUuid($data['user_id']));
             if (!$player) {
                 return $this->error(self::API_CODE_PLAYER_NOT_EXIST);
             }
@@ -617,7 +637,7 @@ class MtGameController
             }
 
             // 3. 查询玩家
-            $player = Player::where('uuid', $data['user_id'])->first();
+            $player = PlayerCacheService::getByUuid($this->extractPlayerUuid($data['user_id']));
             if (!$player) {
                 return $this->error(self::API_CODE_PLAYER_NOT_EXIST);
             }
