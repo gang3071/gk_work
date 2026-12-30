@@ -129,7 +129,7 @@ WHERE action = 'open'
   AND datetime <= '{$dateTo} 23:59:59'
   {$machineFilter}
   {$playerFilter}
-ORDER BY datetime ASC
+ORDER BY datetime DESC
 LIMIT {$limit}
 FORMAT JSONEachRow";
 
@@ -228,6 +228,7 @@ function findMysqlMatch(array $chRow, array $mysqlByMachine, int $window): ?arra
 
 // 组合结果
 $results = [];
+$dangerDedup = []; // 同一机台同一秒内只保留一条危险记录（"開分"+"開分開始"是同一次操作）
 foreach ($chRows as $chRow) {
     $mysqlMatch = findMysqlMatch($chRow, $mysqlByMachine, $window);
 
@@ -235,18 +236,20 @@ foreach ($chRows as $chRow) {
     $isAdminCh  = $chRow['source_type'] === 'admin';
     $isAdminMy  = $mysqlMatch && (int)$mysqlMatch['user_id'] > 0;
     $hasPLayer  = $gamingUid > 0;
-    // 从 action_desc 解析本次上分量（SongJackpot 格式有，其他机型可能无）
-    $chOpenAmt  = null;
-    if (preg_match('/開分量=(\d+)/', $chRow['action_desc'], $m)) $chOpenAmt = (int)$m[1];
     // CH 有记录但 MySQL 无匹配 = 危险，同时满足以下条件：
-    // 1. gaming_uid > 0：机台上有玩家
-    // 2. chOpenAmt > 0：能解析出上分量且 > 0（无法解析的不算，避免误报）
-    // 3. source_type != system：排除系统自动操作
+    // 1. source_type = admin：必须是后台管理员操作
+    // 2. gaming_uid > 0：机台上有玩家（否则只是空机台上分，不算串通）
+    // 3. MySQL 无匹配：数据库没有对应记录
     $isDanger   = $mysqlMatch === null
         && $gamingUid > 0
-        && $chOpenAmt !== null
-        && $chOpenAmt > 0
-        && $chRow['source_type'] !== 'system';
+        && $chRow['source_type'] === 'admin';
+
+    // 同一机台同一秒的危险记录去重（"開分"和"開分開始"是同一次操作的两条日志）
+    if ($isDanger) {
+        $dedupKey = $chRow['machine_id'] . '_' . substr($chRow['datetime'], 0, 19);
+        if (isset($dangerDedup[$dedupKey])) continue;
+        $dangerDedup[$dedupKey] = true;
+    }
 
     $results[] = [
         'ch'          => $chRow,
@@ -362,6 +365,10 @@ foreach ($results as $i => $r) {
         $actualOpen  = null;
         $beforePoint = null;
         if (preg_match('/開分量=(\d+)/', $ch['action_desc'], $m)) $actualOpen  = (int)$m[1];
+        // action_desc 解析不到时，用 CH machine_state.open_point 作备选
+        if ($actualOpen === null && isset($ch['open_point']) && (int)$ch['open_point'] > 0) {
+            $actualOpen = (int)$ch['open_point'];
+        }
         if (preg_match('/前分數=(\d+)/', $ch['action_desc'], $m)) $beforePoint = (int)$m[1];
         if ($actualOpen !== null) {
             $afterPoint = ($beforePoint ?? 0) + $actualOpen;
@@ -428,7 +435,13 @@ if ($dangerCount > 0) {
         $ch    = $r['ch'];
         $mysql = $r['mysql'];
         $open  = $r['mysql'] ? (float)($r['mysql']['open_point'] ?? 0) : 0;
-        if (!$r['mysql'] && preg_match('/開分量=(\d+)/', $ch['action_desc'], $m)) $open = (int)$m[1];
+        if (!$r['mysql']) {
+            if (preg_match('/開分量=(\d+)/', $ch['action_desc'], $m)) {
+                $open = (int)$m[1];
+            } elseif (isset($ch['open_point']) && (int)$ch['open_point'] > 0) {
+                $open = (int)$ch['open_point'];
+            }
+        }
 
         $machInfo = $machineMap[$ch['machine_id']] ?? null;
         $oddsX    = (float)($machInfo['odds_x'] ?? 1);
