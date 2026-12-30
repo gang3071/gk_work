@@ -1746,9 +1746,9 @@ function machineWash(
             $spinEndReason = in_array($path, ['leave', 'switch'], true)
                 ? \app\model\PlayerSpinSession::END_REASON_LEAVE
                 : \app\model\PlayerSpinSession::END_REASON_DOWN;
-            \app\service\SpinRewardService::endSession($machine, $player->id, $spinEndReason);
+            \app\service\SpinRewardService::clearActivityRecord($machine, $player->id, $spinEndReason);
         } catch (\Throwable $spinEndError) {
-            \support\Log::warning('SpinRewardService::endSession（machineWash）失敗', [
+            \support\Log::warning('SpinRewardService::clearActivityRecord（machineWash）失敗', [
                 'machine_id' => $machine->id,
                 'player_id'  => $player->id,
                 'error'      => $spinEndError->getMessage(),
@@ -4301,9 +4301,9 @@ if (!function_exists('resetMachineTrans')) {
 
         // 轉數獎勵活動：強制踢台視為棄台，結束當局 Session（累計轉數歸零）
         try {
-            \app\service\SpinRewardService::endSession($machine, $player->id, \app\model\PlayerSpinSession::END_REASON_LEAVE);
+            \app\service\SpinRewardService::clearActivityRecord($machine, $player->id, \app\model\PlayerSpinSession::END_REASON_LEAVE);
         } catch (\Throwable $spinEndError) {
-            \support\Log::warning('SpinRewardService::endSession（resetMachineTrans）失敗', [
+            \support\Log::warning('SpinRewardService::clearActivityRecord（resetMachineTrans）失敗', [
                 'machine_id' => $machine->id,
                 'player_id'  => $player->id,
                 'error'      => $spinEndError->getMessage(),

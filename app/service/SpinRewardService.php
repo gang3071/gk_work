@@ -28,8 +28,10 @@ use Throwable;
  *   - 發放積分 / 餘額（含帳變、積分紀錄、獎勵記錄）
  *   - 客戶端 WS 通知
  *
- * 當局結束（棄台 / 下分 / 掉線）可呼叫：
- *   SpinRewardService::endSession($machine, $playerId, $endReason)
+ * 當局活動記錄清理（棄台 / 下分 / 換台 / 掉線 / 管理員踢台）統一呼叫：
+ *   SpinRewardService::clearActivityRecord($machine, $playerId, $endReason)
+ * 掉線可直接呼叫：
+ *   SpinRewardService::onMachineOffline($machine, $playerId)
  */
 class SpinRewardService
 {
@@ -95,8 +97,8 @@ class SpinRewardService
             if (empty($session) || empty($session['session_id'])) {
                 $session = [];
             } elseif (self::shouldResetSession($session, $now)) {
-                // 活動已到期 → 結束舊局，重新匹配
-                self::endSession($machine, $playerId, PlayerSpinSession::END_REASON_OFFLINE, (int)$session['session_id']);
+                // 活動已到期 → 清理舊局活動記錄，重新匹配
+                self::clearActivityRecord($machine, $playerId, PlayerSpinSession::END_REASON_OFFLINE, (int)$session['session_id']);
                 $session = [];
             }
 
@@ -173,14 +175,17 @@ class SpinRewardService
     }
 
     /**
-     * 結束當局 Session（棄台 / 下分 / 掉線）
+     * 統一清理玩家當局活動記錄（棄台 / 下分 / 換台 / 掉線 / 管理員強制踢台共用）
+     *
+     * 會將進行中的 player_spin_session 設為已結束、刪除 Redis 當局 Session，
+     * 並清除該玩家／機台的活動匹配快取，讓下一局重新匹配活動。
      *
      * @param Machine $machine
      * @param int     $playerId
      * @param int     $endReason PlayerSpinSession::END_REASON_*
      * @param int|null $sessionId 已知的 session_id（可選）
      */
-    public static function endSession(
+    public static function clearActivityRecord(
         Machine $machine,
         int $playerId,
         int $endReason = PlayerSpinSession::END_REASON_LEAVE,
@@ -229,9 +234,12 @@ class SpinRewardService
             }
             $query->update($update);
 
+            // 清除 Redis 當局 Session 與活動匹配快取，避免下一局沿用舊資料
             $redis->del($key);
+            $redis->del(self::ACTIVITY_CACHE_PREFIX . (int)$machine->id . ':' . $playerId);
+            unset(self::$activityLocalCache[(int)$machine->id . ':' . $playerId]);
         } catch (Throwable $e) {
-            Log::warning('SpinRewardService::endSession 失敗', [
+            Log::warning('SpinRewardService::clearActivityRecord 失敗', [
                 'machine_id' => $machine->id,
                 'player_id'  => $playerId,
                 'end_reason' => $endReason,
@@ -241,11 +249,23 @@ class SpinRewardService
     }
 
     /**
-     * 機台掉線時可用：以「掉線/中斷」原因結束當局
+     * 保留舊方法名稱，內部轉呼叫統一清理方法
+     */
+    public static function endSession(
+        Machine $machine,
+        int $playerId,
+        int $endReason = PlayerSpinSession::END_REASON_LEAVE,
+        ?int $sessionId = null
+    ): void {
+        self::clearActivityRecord($machine, $playerId, $endReason, $sessionId);
+    }
+
+    /**
+     * 機台掉線時可用：與棄台／下分相同，以「掉線/中斷」原因清理當局活動記錄
      */
     public static function onMachineOffline(Machine $machine, int $playerId): void
     {
-        self::endSession($machine, $playerId, PlayerSpinSession::END_REASON_OFFLINE);
+        self::clearActivityRecord($machine, $playerId, PlayerSpinSession::END_REASON_OFFLINE);
     }
 
     /**
