@@ -263,6 +263,90 @@ foreach ($chRows as $chRow) {
     ];
 }
 
+// ══════════════════════════════════════════════════
+// Step 3.5: 对危险记录，查前后心跳确定实际上分量
+// ══════════════════════════════════════════════════
+$dangerResults = array_filter($results, fn($r) => $r['is_danger']);
+if (!empty($dangerResults)) {
+    // 收集危险记录涉及的机台ID和时间范围
+    $hbMachineIds = [];
+    $hbMinTs = PHP_INT_MAX;
+    $hbMaxTs = 0;
+    foreach ($dangerResults as $r) {
+        $hbMachineIds[] = (int)$r['ch']['machine_id'];
+        $ts = strtotime($r['ch']['datetime']);
+        $hbMinTs = min($hbMinTs, $ts);
+        $hbMaxTs = max($hbMaxTs, $ts);
+    }
+    $hbMachineIds = array_unique($hbMachineIds);
+    $hbFrom = date('Y-m-d H:i:s', $hbMinTs - 120); // 前2分钟
+    $hbTo   = date('Y-m-d H:i:s', $hbMaxTs + 120); // 后2分钟
+    $hbIdList = implode(',', $hbMachineIds);
+
+    $hbSql = "SELECT
+        datetime,
+        machine_id,
+        visitParamExtractInt(machine_state, 'point') AS point
+    FROM {$CH_DATABASE}.{$CH_TABLE}
+    WHERE action = 'heartbeat'
+      AND machine_id IN ({$hbIdList})
+      AND datetime >= '{$hbFrom}'
+      AND datetime <= '{$hbTo}'
+    ORDER BY machine_id ASC, datetime ASC
+    LIMIT 50000
+    FORMAT JSONEachRow";
+
+    $hbCh = curl_init("http://{$CH_HOST}:{$CH_PORT}/");
+    curl_setopt_array($hbCh, [
+        CURLOPT_POST           => true,
+        CURLOPT_POSTFIELDS     => $hbSql,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT        => 30,
+        CURLOPT_USERPWD        => "{$CH_USER}:{$CH_PASSWORD}",
+        CURLOPT_HTTPHEADER     => ['Content-Type: text/plain; charset=utf-8'],
+    ]);
+    $hbBody = curl_exec($hbCh);
+    $hbCode = curl_getinfo($hbCh, CURLINFO_HTTP_CODE);
+    curl_close($hbCh);
+
+    // 按机台分组心跳（已按 datetime ASC 排序）
+    $hbByMachine = [];
+    if ($hbCode === 200) {
+        foreach (explode("\n", trim($hbBody)) as $line) {
+            $line = trim($line);
+            if (!$line) continue;
+            $hb = json_decode($line, true);
+            if ($hb) $hbByMachine[$hb['machine_id']][] = $hb;
+        }
+    }
+
+    // 对每条危险记录，找命令时间前后最近的心跳
+    foreach ($results as &$r) {
+        if (!$r['is_danger']) continue;
+        $machineId = (int)$r['ch']['machine_id'];
+        $cmdTs     = strtotime($r['ch']['datetime']);
+        if (!isset($hbByMachine[$machineId])) continue;
+
+        $pointBefore = null;
+        $pointAfter  = null;
+        foreach ($hbByMachine[$machineId] as $hb) {
+            $hbTs = strtotime($hb['datetime']);
+            if ($hbTs <= $cmdTs) {
+                $pointBefore = (int)$hb['point']; // 滚动更新，取最近的前心跳
+            } elseif ($pointAfter === null && $hbTs > $cmdTs) {
+                $pointAfter = (int)$hb['point'];  // 第一个后心跳
+            }
+        }
+
+        if ($pointBefore !== null && $pointAfter !== null) {
+            $r['point_before']  = $pointBefore;
+            $r['point_after']   = $pointAfter;
+            $r['actual_open']   = max(0, $pointAfter - $pointBefore);
+        }
+    }
+    unset($r);
+}
+
 // 批量查玩家 UUID
 $allGamingUids = array_unique(array_filter(array_column($results, 'gaming_uid')));
 if (!empty($allGamingUids)) {
@@ -352,31 +436,29 @@ foreach ($results as $i => $r) {
         echo "       玩家ID   : 无（机台无玩家）\n";
     }
 
-    // 上分量优先用 MySQL open_point（最权威），MySQL 无匹配时从 action_desc 解析
-    // action_desc 格式因机型而异：
-    //   SongJackpot: "開分開始 開分量=100 前分數=0"
-    //   Slot:        "開分開始 前分數=0"（无开分量）
-    //   Jackpot:     "開分開始"（无任何数值）
-    // 上分量和金额换算（金额 = 分数 × odds_y / odds_x）
+    // 上分量取值优先级：
+    //   1. MySQL open_point（有匹配时最权威）
+    //   2. 心跳前后差值（after.point - before.point）
+    //   3. action_desc 解析 開分量=N
+    //   4. CH machine_state.open_point
     if ($mysql) {
         $actualOpen = (float)($mysql['open_point'] ?? 0);
         $openLabel  = C_GREEN . "{$actualOpen} 分（MySQL）" . C_NC;
+    } elseif (isset($r['actual_open'])) {
+        $actualOpen  = $r['actual_open'];
+        $pointBefore = $r['point_before'];
+        $pointAfter  = $r['point_after'];
+        $openLabel   = C_GREEN . "{$actualOpen} 分（心跳差值）" . C_NC
+            . "  上分前: {$pointBefore} 分  上分后: {$pointAfter} 分";
     } else {
         $actualOpen  = null;
-        $beforePoint = null;
-        if (preg_match('/開分量=(\d+)/', $ch['action_desc'], $m)) $actualOpen  = (int)$m[1];
-        // action_desc 解析不到时，用 CH machine_state.open_point 作备选
+        if (preg_match('/開分量=(\d+)/', $ch['action_desc'], $m)) $actualOpen = (int)$m[1];
         if ($actualOpen === null && isset($ch['open_point']) && (int)$ch['open_point'] > 0) {
             $actualOpen = (int)$ch['open_point'];
         }
-        if (preg_match('/前分數=(\d+)/', $ch['action_desc'], $m)) $beforePoint = (int)$m[1];
-        if ($actualOpen !== null) {
-            $afterPoint = ($beforePoint ?? 0) + $actualOpen;
-            $openLabel  = C_GREEN . "{$actualOpen} 分" . C_NC
-                . ($beforePoint !== null ? "  上分前: {$beforePoint} 分  上分后: {$afterPoint} 分" : '');
-        } else {
-            $openLabel  = C_YELLOW . "未知（{$ch['action_desc']}）" . C_NC;
-        }
+        $openLabel = $actualOpen !== null
+            ? C_GREEN . "{$actualOpen} 分" . C_NC
+            : C_YELLOW . "未知（{$ch['action_desc']}）" . C_NC;
     }
     // 换算金额
     $amountLabel = '';
@@ -434,8 +516,13 @@ if ($dangerCount > 0) {
     foreach ($dangerList as $r) {
         $ch    = $r['ch'];
         $mysql = $r['mysql'];
-        $open  = $r['mysql'] ? (float)($r['mysql']['open_point'] ?? 0) : 0;
-        if (!$r['mysql']) {
+        // 上分量取值优先级：MySQL > 心跳差值 > action_desc > CH open_point
+        if ($r['mysql']) {
+            $open = (float)($r['mysql']['open_point'] ?? 0);
+        } elseif (isset($r['actual_open'])) {
+            $open = $r['actual_open'];
+        } else {
+            $open = 0;
             if (preg_match('/開分量=(\d+)/', $ch['action_desc'], $m)) {
                 $open = (int)$m[1];
             } elseif (isset($ch['open_point']) && (int)$ch['open_point'] > 0) {
