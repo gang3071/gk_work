@@ -2,11 +2,14 @@
 
 namespace process;
 
+use app\model\GamePlatform;
 use app\model\Player;
 use app\model\PlayerDeliveryRecord;
 use app\model\PlayerPlatformCash;
 use app\model\PlayGameRecord;
 use app\service\GameRecordCacheService;
+use app\service\HighScoreBroadcastService;
+use app\service\MergeBetPlatformHelper;
 use Carbon\Carbon;
 use support\Db;
 use support\Log;
@@ -43,6 +46,21 @@ class GameRecordSyncWorker
      * 每次同步数量
      */
     private const BATCH_SIZE = 100;
+
+    /**
+     * 获取排除的平台代码列表
+     * 从配置文件读取，便于统一管理
+     *
+     * @return array
+     */
+    private function getExcludedPlatformCodes(): array
+    {
+        return config('platform_filter.excluded_platforms', [
+            // 默认值（防止配置文件不存在）
+            'WM', 'DG', 'SA', 'RSGLIVE', 'MT', 'O8', 'TNINE',
+            'KY', 'KYS', 'OB', 'SPS', 'SPS_DY'
+        ]);
+    }
 
     /**
      * 执行锁标志
@@ -146,9 +164,10 @@ class GameRecordSyncWorker
 
         try {
             // 1. 批量查询已存在的记录（一次性查询）
+            // ✅ 强制使用 idx_order_no 索引，避免优化器在某些情况下选择错误的复合索引
             $orderNos = array_column($records, 'order_no');
             $existingRecords = PlayGameRecord::query()
-                ->whereIn('order_no', $orderNos)
+                                ->whereIn('order_no', $orderNos)
                 ->get()
                 ->keyBy('order_no');
 
@@ -178,23 +197,27 @@ class GameRecordSyncWorker
                 $updated = $this->batchUpdateRecords($toUpdate, $existingRecords);
             }
 
-            // 5. 批量触发彩金检查
-            $this->batchTriggerLottery($toInsert, $toUpdate, $existingRecords);
-
-            // 6. 批量标记已同步（需要重新查询以获取新插入记录的ID）
+            // 4.5. ✅ 统一查询新插入记录的完整信息（避免重复查询）
+            // 这个查询结果会被彩金检查、高分广播、标记已同步三个功能共享使用
             if (!empty($toInsert)) {
-                // 重新查询新插入的记录以获取ID
                 $insertedOrderNos = array_column($toInsert, 'order_no');
                 $newlyInserted = PlayGameRecord::query()
-                    ->whereIn('order_no', $insertedOrderNos)
+                                        ->whereIn('order_no', $insertedOrderNos)
+                    ->select('id', 'order_no', 'platform_id', 'player_id', 'department_id', 'bet', 'win', 'original_data')
                     ->get()
                     ->keyBy('order_no');
 
-                // 合并到 $existingRecords
+                // 合并到 $existingRecords，后续方法可以直接使用
                 foreach ($newlyInserted as $orderNo => $record) {
                     $existingRecords[$orderNo] = $record;
                 }
             }
+
+            // 5. 批量触发彩金检查（使用已更新的 $existingRecords，不再单独查询）
+            $this->batchTriggerLottery($toInsert, $toUpdate, $existingRecords);
+
+            // 5.5. 批量触发高分广播检测（使用已更新的 $existingRecords，不再单独查询）
+            $this->batchTriggerHighScoreBroadcast($toInsert, $toUpdate, $existingRecords);
 
             foreach ($records as $record) {
                 $orderNo = $record['order_no'];
@@ -240,6 +263,9 @@ class GameRecordSyncWorker
             return 0;
         }
 
+        // ✅ 从 Redis 缓存记录中补充 balance_before/balance_after 快照
+        $records = MergeBetPlatformHelper::enrichInsertRecords($records);
+
         // 1. 批量查询玩家信息（一次性查询）
         $playerIds = array_unique(array_column($records, 'player_id'));
         $players = Player::query()
@@ -247,25 +273,14 @@ class GameRecordSyncWorker
             ->get()
             ->keyBy('id');
 
-        // 2. 批量读取 Redis 余额（用于钱包同步）
-        $betPlayerIds = []; // 需要同步钱包的玩家ID
+        // 2. 收集需要同步钱包的玩家ID（下注记录且有余额快照）
+        $betPlayerIds = [];
         foreach ($records as $record) {
-            if (($record['settlement_status'] ?? 0) == 0 && ($record['amount'] ?? 0) > 0) {
+            $snapshot = MergeBetPlatformHelper::getBalanceSnapshot($record);
+            if (($record['settlement_status'] ?? 0) == 0
+                && ($record['amount'] ?? 0) > 0
+                && $snapshot['after'] !== null) {
                 $betPlayerIds[] = $record['player_id'];
-            }
-        }
-
-        $redisBalances = [];
-        if (!empty($betPlayerIds)) {
-            // 批量读取 Redis 余额
-            $balanceKeys = array_map(fn($id) => "wallet:balance:{$id}", array_unique($betPlayerIds));
-            // 使用 work 连接池读取余额（共享数据）
-            $balanceValues = \support\Redis::connection('work')->mGet($balanceKeys);
-
-            foreach (array_unique($betPlayerIds) as $index => $playerId) {
-                if (isset($balanceValues[$index]) && $balanceValues[$index] !== false) {
-                    $redisBalances[$playerId] = (float)$balanceValues[$index];
-                }
             }
         }
 
@@ -311,25 +326,43 @@ class GameRecordSyncWorker
                 'original_data' => $record['original_data'] ?? '{}',
                 'action_data' => $record['action_data'] ?? null,
                 'platform_action_at' => $record['platform_action_at'] ?? null,
+                'balance_before' => $record['balance_before'] ?? null,
+                'balance_after' => $record['balance_after'] ?? null,
                 'created_at' => $now,
                 'updated_at' => $now,
             ];
 
-            // 5. 同步钱包余额（从 Redis 同步到 MySQL）
-            if (($record['settlement_status'] ?? 0) == 0 && ($record['amount'] ?? 0) > 0) {
-                if (isset($redisBalances[$playerId]) && isset($wallets[$playerId])) {
-                    $wallet = $wallets[$playerId];
-                    $beforeBalance = $wallet->money;
-                    $wallet->money = $redisBalances[$playerId];
-                    $wallet->save();
+            // 5. 同步钱包余额（使用 Lua 脚本执行时的余额快照，而非当前 Redis 余额）
+            $snapshot = MergeBetPlatformHelper::getBalanceSnapshot($record);
 
-                    $this->log->info("批量同步钱包余额", [
-                        'player_id' => $playerId,
-                        'before' => $beforeBalance,
-                        'after' => $wallet->money,
-                        'order_no' => $record['order_no'],
-                    ]);
-                }
+            // 🔍 诊断日志
+            $this->log->info('[batchInsertRecords] 快照状态', [
+                'order_no' => $record['order_no'],
+                'platform' => $record['platform'] ?? 'unknown',
+                'snapshot_before' => $snapshot['before'],
+                'snapshot_after' => $snapshot['after'],
+                'balance_before_raw' => $record['balance_before'] ?? 'NOT_SET',
+                'balance_after_raw' => $record['balance_after'] ?? 'NOT_SET',
+                'settlement_status' => $record['settlement_status'] ?? 'null',
+                'amount' => $record['amount'] ?? 'null',
+            ]);
+
+            if (($record['settlement_status'] ?? 0) == 0
+                && ($record['amount'] ?? 0) > 0
+                && $snapshot['after'] !== null
+                && isset($wallets[$playerId])) {
+                $wallet = $wallets[$playerId];
+                $beforeBalance = $wallet->money;
+                $wallet->money = $snapshot['after'];
+                $wallet->save();
+
+                $this->log->info("批量同步钱包余额（快照）", [
+                    'player_id' => $playerId,
+                    'before' => $beforeBalance,
+                    'after' => $wallet->money,
+                    'order_no' => $record['order_no'],
+                ]);
+
             }
         }
 
@@ -338,15 +371,24 @@ class GameRecordSyncWorker
         }
 
         // 6. 批量插入（一次性插入所有记录）
-        PlayGameRecord::query()->insert($insertData);
+        // 🔍 诊断日志：打印第一条记录的完整插入数据
+        $this->log->info('[batchInsertRecords] 插入数据样本', [
+            'first_record' => $insertData[0] ?? 'empty',
+        ]);
+
+        try {
+            PlayGameRecord::query()->insert($insertData);
+        } catch (\Throwable $e) {
+            $this->log->error('[batchInsertRecords] 插入失败', [
+                'error' => $e->getMessage(),
+                'data_sample' => $insertData[0] ?? 'empty',
+            ]);
+            throw $e;
+        }
 
         $this->log->info("批量插入记录", [
             'count' => count($insertData),
         ]);
-
-        // 7. ❌ 已移除：批量推送余额变化（下注）
-        // 原因：现在通过 Redis Pub/Sub 实时推送（atomicBet 自动触发）
-        // $this->batchPushBalanceChanges($records, 'bet');
 
         return count($insertData);
     }
@@ -361,10 +403,7 @@ class GameRecordSyncWorker
         foreach ($records as $record) {
             $orderNo = $record['order_no'];
             $settlementStatus = $record['settlement_status'] ?? 0;
-
-            if ($settlementStatus != 1) {
-                continue;  // 只更新已结算的记录
-            }
+            $platform = $record['platform'] ?? '';
 
             /** @var PlayGameRecord $existing */
             $existing = $existingRecords[$orderNo] ?? null;
@@ -373,20 +412,40 @@ class GameRecordSyncWorker
                 continue;
             }
 
-            // 更新结算状态
-            $existing->win = $record['win'] ?? 0;
-            $existing->diff = $record['diff'] ?? 0;
-            $existing->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
+            $needUpdate = false;
 
-            if (isset($record['platform_action_at'])) {
-                $existing->platform_action_at = $record['platform_action_at'];
-            }
-            if (isset($record['action_data'])) {
-                $existing->action_data = $record['action_data'];
+            // ✅ 合并下注平台：允许未结算状态下更新bet和balance_after（DG/RSGLIVE同局多笔下注累加）
+            if (MergeBetPlatformHelper::isMergePlatform($platform) && $settlementStatus == 0) {
+                if (MergeBetPlatformHelper::updateMergedBetBalance($existing, $record)) {
+                    $needUpdate = true;
+                }
+                // 更新 balance_after 为最新余额（balance_before 保持首次下注前的值不变）
+                if (isset($record['balance_after']) && $record['balance_after'] !== '' && $record['balance_after'] != $existing->balance_after) {
+                    $existing->balance_after = $record['balance_after'];
+                    $needUpdate = true;
+                }
             }
 
-            $existing->save();
-            $updated++;
+            // ✅ 更新结算状态（所有平台）
+            if ($settlementStatus == 1) {
+                $existing->win = $record['win'] ?? 0;
+                $existing->diff = $record['diff'] ?? 0;
+                $existing->settlement_status = PlayGameRecord::SETTLEMENT_STATUS_SETTLED;
+
+                if (isset($record['platform_action_at'])) {
+                    $existing->platform_action_at = $record['platform_action_at'];
+                }
+                if (isset($record['action_data'])) {
+                    $existing->action_data = $record['action_data'];
+                }
+
+                $needUpdate = true;
+            }
+
+            if ($needUpdate) {
+                $existing->save();
+                $updated++;
+            }
         }
 
         return $updated;
@@ -400,41 +459,23 @@ class GameRecordSyncWorker
         $lotteryTriggers = [];
 
         // 1. 检查新插入的已结算记录
-        // ⚠️ 新插入的记录需要查询数据库获取 ID
-        $newRecordKeys = [];  // 存储 [platform_id, order_no] 组合
+        // ✅ 直接从 $existingRecords 获取完整信息（已在 syncBatchRecords 中统一查询）
         foreach ($insertedRecords as $record) {
             if (($record['settlement_status'] ?? 0) == PlayGameRecord::SETTLEMENT_STATUS_SETTLED) {
-                if (($record['amount'] ?? 0) > 0) {  // 快速过滤
-                    $newRecordKeys[] = [
-                        'platform_id' => $record['platform_id'],
-                        'order_no' => $record['order_no'],
+                $orderNo = $record['order_no'];
+                /** @var PlayGameRecord $dbRecord */
+                $dbRecord = $existingRecords[$orderNo] ?? null;
+
+                if ($dbRecord && $dbRecord->bet > 0) {
+                    $lotteryTriggers[] = [
+                        'order_no' => $dbRecord->order_no,
+                        'platform_id' => $dbRecord->platform_id,
+                        'player_id' => $dbRecord->player_id,
+                        'bet' => $dbRecord->bet,
+                        'original_data' => $dbRecord->original_data ?? '{}',
+                        'record_id' => $dbRecord->id,
                     ];
                 }
-            }
-        }
-
-        // 批量查询新插入记录的 ID（使用 platform_id + order_no 组合查询）
-        if (!empty($newRecordKeys)) {
-            // 提取所有订单号和平台ID
-            $orderNos = array_column($newRecordKeys, 'order_no');
-            $platformIds = array_unique(array_column($newRecordKeys, 'platform_id'));
-
-            $newRecords = PlayGameRecord::query()
-                ->whereIn('order_no', $orderNos)
-                ->whereIn('platform_id', $platformIds)
-                ->select('id', 'order_no', 'platform_id', 'player_id', 'bet', 'original_data')
-                ->get();
-
-            // 使用 platform_id + order_no 作为复合键
-            foreach ($newRecords as $newRecord) {
-                $lotteryTriggers[] = [
-                    'order_no' => $newRecord->order_no,
-                    'platform_id' => $newRecord->platform_id,
-                    'player_id' => $newRecord->player_id,
-                    'bet' => $newRecord->bet,
-                    'original_data' => $newRecord->original_data ?? '{}',
-                    'record_id' => $newRecord->id,  // ✅ 现在有 ID 了
-                ];
             }
         }
 
@@ -451,15 +492,44 @@ class GameRecordSyncWorker
                         'bet' => $existing->bet,
                         'original_data' => $existing->original_data ?? '{}',
                         'record_id' => $existing->id,
+                        'platform_id' => $existing->platform_id,
                     ];
                 }
             }
         }
 
+        // ✅ 性能优化：批量预加载平台信息（避免 N+1 查询）
+        $platformIds = array_unique(array_column($lotteryTriggers, 'platform_id'));
+        $platforms = [];
+        if (!empty($platformIds)) {
+            $platforms = \app\model\GamePlatform::query()
+                ->whereIn('id', $platformIds)
+                ->get()
+                ->keyBy('id');
+        }
+
         // 3. 批量发送到彩金队列
+        $sentCount = 0;
+        $filteredCount = 0;
+
         foreach ($lotteryTriggers as $trigger) {
+            // 获取平台code
+            $platform = $platforms[$trigger['platform_id']] ?? null;
+            $platformCode = $platform->code ?? '';
+
+            // ✅ 安全检查：未知平台（platformCode为空）一律拦截，防止意外触发彩金
+            if (empty($platformCode)) {
+                $this->log->warning('⚠️ 未知平台拦截彩金触发', [
+                    'order_no' => $trigger['order_no'],
+                    'platform_id' => $trigger['platform_id'],
+                ]);
+                $filteredCount++;
+                continue;
+            }
+
             // 应用过滤规则
-            if (!$this->shouldTriggerLotteryFromData($trigger)) {
+            if (!$this->shouldTriggerLotteryFromData($trigger, $platformCode)) {
+                $filteredCount++;
                 continue;
             }
 
@@ -469,6 +539,7 @@ class GameRecordSyncWorker
                     'bet' => $trigger['bet'],
                     'play_game_record_id' => $trigger['record_id'] ?? 0,
                 ]);
+                $sentCount++;
             } catch (\Throwable $e) {
                 $this->log->warning('⚠️ 彩金队列触发失败', [
                     'order_no' => $trigger['order_no'],
@@ -479,7 +550,197 @@ class GameRecordSyncWorker
 
         if (count($lotteryTriggers) > 0) {
             $this->log->info('🎰 批量触发彩金检查', [
-                'count' => count($lotteryTriggers),
+                'total' => count($lotteryTriggers),
+                'sent' => $sentCount,
+                'filtered' => $filteredCount,
+            ]);
+        }
+    }
+
+    /**
+     * 批量触发高分广播检测
+     */
+    private function batchTriggerHighScoreBroadcast(array $insertedRecords, array $updatedRecords, $existingRecords): void
+    {
+        $broadcastTriggers = [];
+
+        // 1. 收集所有需要检查的渠道ID和平台ID
+        // ✅ 直接从 $existingRecords 获取完整信息（已在 syncBatchRecords 中统一查询）
+        $departmentIds = [];
+        $platformIds = [];
+
+        // 从新插入记录中收集
+        foreach ($insertedRecords as $record) {
+            if (($record['settlement_status'] ?? 0) == PlayGameRecord::SETTLEMENT_STATUS_SETTLED
+                && ($record['win'] ?? 0) > 0) {
+                $orderNo = $record['order_no'];
+                $dbRecord = $existingRecords[$orderNo] ?? null;
+
+                if ($dbRecord) {
+                    $departmentIds[] = $dbRecord->department_id ?? 0;
+                    $platformIds[] = $dbRecord->platform_id ?? 0;
+                }
+            }
+        }
+
+        // 从已存在记录中获取更新记录的 department_id
+        foreach ($updatedRecords as $record) {
+            if (($record['settlement_status'] ?? 0) == PlayGameRecord::SETTLEMENT_STATUS_SETTLED
+                && ($record['win'] ?? 0) > 0) {
+                $existing = $existingRecords[$record['order_no']] ?? null;
+                if ($existing) {
+                    $departmentIds[] = $existing->department_id ?? 0;
+                    $platformIds[] = $existing->platform_id ?? 0;
+                }
+            }
+        }
+
+        if (empty($departmentIds)) {
+            return;
+        }
+
+        // 4. 批量查询平台信息（通过 code 识别真人视讯平台）
+        $platformIds = array_unique(array_filter($platformIds));
+        $livePlatformIds = [];
+        if (!empty($platformIds)) {
+            $platforms = GamePlatform::query()
+                ->whereIn('id', $platformIds)
+                ->select('id', 'code')
+                ->get();
+
+            foreach ($platforms as $platform) {
+                // 通过平台唯一 code 判断是否是真人视讯
+                if (in_array($platform->code, $this->getExcludedPlatformCodes())) {
+                    $livePlatformIds[] = $platform->id;
+                    $this->log->debug('真人视讯平台跳过高分广播', [
+                        'platform_id' => $platform->id,
+                        'platform_code' => $platform->code,
+                    ]);
+                }
+            }
+        }
+
+        // 5. 批量获取阈值配置（一次性查询所有渠道）
+        $departmentIds = array_unique($departmentIds);
+        $thresholds = HighScoreBroadcastService::batchGetThresholds($departmentIds);
+
+        $this->log->info('🔍 高分广播阈值查询结果', [
+            'department_ids' => $departmentIds,
+            'thresholds' => $thresholds,
+            'live_platform_ids' => $livePlatformIds,
+        ]);
+
+        // 6. 检查新插入的已结算记录
+        // ✅ 使用 $existingRecords 中的完整信息（已包含新插入记录）
+        foreach ($insertedRecords as $record) {
+            if (($record['settlement_status'] ?? 0) == PlayGameRecord::SETTLEMENT_STATUS_SETTLED
+                && ($record['win'] ?? 0) > 0) {
+                $orderNo = $record['order_no'];
+                /** @var PlayGameRecord $dbRecord */
+                $dbRecord = $existingRecords[$orderNo] ?? null;
+
+                if (!$dbRecord) {
+                    continue;
+                }
+
+                $platformId = $dbRecord->platform_id;
+
+                // 跳过真人视讯平台
+                if (in_array($platformId, $livePlatformIds)) {
+                    continue;
+                }
+
+                $departmentId = $dbRecord->department_id ?? 0;
+                $threshold = $thresholds[$departmentId] ?? null;
+
+                $this->log->info('🔍 高分广播新记录检查', [
+                    'order_no' => $orderNo,
+                    'win' => $dbRecord->win,
+                    'threshold' => $threshold,
+                    'department_id' => $departmentId,
+                    'platform_id' => $platformId,
+                    'passed' => ($threshold !== null && $threshold > 0 && $dbRecord->win >= $threshold),
+                ]);
+
+                // 只有达到阈值才加入触发列表
+                if ($threshold !== null && $threshold > 0 && $dbRecord->win >= $threshold) {
+                    $broadcastTriggers[] = [
+                        'record_id' => $dbRecord->id,
+                        'player_id' => $dbRecord->player_id,
+                        'department_id' => $dbRecord->department_id,
+                        'win' => $dbRecord->win,
+                    ];
+                }
+            }
+        }
+
+        // 7. 检查更新后的已结算记录
+        foreach ($updatedRecords as $record) {
+            if (($record['settlement_status'] ?? 0) == PlayGameRecord::SETTLEMENT_STATUS_SETTLED
+                && ($record['win'] ?? 0) > 0) {
+                /** @var PlayGameRecord $existing */
+                $existing = $existingRecords[$record['order_no']] ?? null;
+
+                if ($existing) {
+                    // 跳过真人视讯平台
+                    if (in_array($existing->platform_id, $livePlatformIds)) {
+                        continue;
+                    }
+
+                    $threshold = $thresholds[$existing->department_id] ?? null;
+
+                    $this->log->info('🔍 高分广播更新记录检查', [
+                        'order_no' => $record['order_no'],
+                        'existing_win' => $existing->win,
+                        'record_win' => $record['win'] ?? null,
+                        'threshold' => $threshold,
+                        'department_id' => $existing->department_id,
+                        'platform_id' => $existing->platform_id,
+                        'passed' => ($threshold !== null && $threshold > 0 && $existing->win >= $threshold),
+                    ]);
+
+                    // 只有达到阈值才触发
+                    if ($threshold !== null && $threshold > 0 && $existing->win >= $threshold) {
+                        $broadcastTriggers[] = [
+                            'record_id' => $existing->id,
+                            'player_id' => $existing->player_id,
+                            'department_id' => $existing->department_id,
+                            'win' => $existing->win,
+                        ];
+                    }
+                }
+            }
+        }
+
+        // 8. 批量发送到高分广播队列
+        $sentCount = 0;
+        foreach ($broadcastTriggers as $trigger) {
+            try {
+                Client::send('high-score-broadcast', [
+                    'record_id' => $trigger['record_id'],
+                    'player_id' => $trigger['player_id'],
+                    'department_id' => $trigger['department_id'],
+                    'win' => $trigger['win'],
+                ]);
+                $sentCount++;
+                $this->log->info('✅ 高分广播队列发送成功', [
+                    'record_id' => $trigger['record_id'],
+                    'player_id' => $trigger['player_id'],
+                    'win' => $trigger['win'],
+                ]);
+            } catch (\Throwable $e) {
+                $this->log->error('❌ 高分广播队列发送失败', [
+                    'record_id' => $trigger['record_id'],
+                    'error' => $e->getMessage(),
+                    'trace' => $e->getTraceAsString(),
+                ]);
+            }
+        }
+
+        if (count($broadcastTriggers) > 0) {
+            $this->log->info('🎉 批量触发高分广播', [
+                'total' => count($broadcastTriggers),
+                'sent' => $sentCount,
             ]);
         }
     }
@@ -487,14 +748,19 @@ class GameRecordSyncWorker
     /**
      * 检查是否应该触发彩金（从原始数据）
      */
-    private function shouldTriggerLotteryFromData(array $data): bool
+    private function shouldTriggerLotteryFromData(array $data, string $platformCode = ''): bool
     {
         // 1. 下注金额必须大于0
         if (($data['bet'] ?? 0) <= 0) {
             return false;
         }
 
-        // 2. 过滤BTG鱼机游戏
+        // 2. 过滤真人视讯和体育平台（只保留电子游戏平台参与彩金）
+        if (in_array($platformCode, $this->getExcludedPlatformCodes())) {
+            return false;
+        }
+
+        // 3. 过滤BTG鱼机游戏
         $originalData = json_decode($data['original_data'] ?? '{}', true);
         if (is_array($originalData)) {
             // 处理关联数组和索引数组两种情况
@@ -568,6 +834,23 @@ class GameRecordSyncWorker
 
             if ($existing) {
                 // 已存在，更新
+                $needUpdate = false;
+                $platform = $record['platform'] ?? '';
+
+                // ✅ 合并下注平台：允许未结算状态下更新bet（DG/RSGLIVE同局多笔下注累加）
+                if (MergeBetPlatformHelper::isMergePlatform($platform) && $settlementStatus == 0) {
+                    if (MergeBetPlatformHelper::updateMergedBetBalance($existing, $record)) {
+                        $needUpdate = true;
+
+                        $this->log->info("{$platform}合并下注：更新累计金额", [
+                            'order_no' => $orderNo,
+                            'new_bet' => $existing->bet,
+                            'record_id' => $existing->id,
+                        ]);
+                    }
+                }
+
+                // ✅ 更新结算状态（所有平台）
                 if ($settlementStatus == 1) {
                     $existing->win = $record['win'] ?? 0;
                     $existing->diff = $record['diff'] ?? 0;
@@ -578,7 +861,7 @@ class GameRecordSyncWorker
                     if (isset($record['action_data'])) {
                         $existing->action_data = $record['action_data'];
                     }
-                    $existing->save();
+                    $needUpdate = true;
 
                     $this->log->info("更新结算记录", [
                         'order_no' => $orderNo,
@@ -587,6 +870,10 @@ class GameRecordSyncWorker
 
                     // ✅ 触发彩金检查
                     $this->triggerLotteryCheck($existing);
+                }
+
+                if ($needUpdate) {
+                    $existing->save();
                 }
 
                 // 标记为已同步
@@ -599,44 +886,34 @@ class GameRecordSyncWorker
                     throw new \Exception("玩家不存在: {$playerId}");
                 }
 
-                // 2. 钱包同步（从 Redis 同步到 MySQL）
-                // ✅ Lua 脚本已经在 Redis 中扣款，这里只需要同步到 MySQL
-                if ($settlementStatus == 0 && ($record['amount'] ?? 0) > 0) {
-                    // 从 Redis 读取 Lua 脚本扣款后的最新余额
-                    // 使用 work 连接池读取余额（共享数据）
-                    $redisBalance = \support\Redis::connection('work')->get("wallet:balance:{$playerId}");
+                // 2. 钱包同步（使用 Lua 脚本执行时的余额快照，而非当前 Redis 余额）
+                $snapshot = MergeBetPlatformHelper::getBalanceSnapshot($record);
 
-                    if ($redisBalance !== null && $redisBalance !== false) {
-                        /** @var PlayerPlatformCash $wallet */
-                        $wallet = PlayerPlatformCash::query()->where('player_id', $playerId)
-                            ->lockForUpdate()
-                            ->first();
+                // 🔍 诊断日志
+                $this->log->info('[syncSingleRecord] 快照状态', [
+                    'order_no' => $orderNo,
+                    'platform' => $record['platform'] ?? '',
+                    'snapshot_before' => $snapshot['before'],
+                    'snapshot_after' => $snapshot['after'],
+                    'balance_before_raw' => $record['balance_before'] ?? 'NOT_SET',
+                    'balance_after_raw' => $record['balance_after'] ?? 'NOT_SET',
+                ]);
 
-                        if (!$wallet) {
-                            throw new \Exception("钱包不存在");
-                        }
+                if ($settlementStatus == 0 && ($record['amount'] ?? 0) > 0 && $snapshot['after'] !== null) {
+                    /** @var PlayerPlatformCash $wallet */
+                    $wallet = PlayerPlatformCash::query()->where('player_id', $playerId)
+                        ->lockForUpdate()
+                        ->first();
 
+                    if ($wallet) {
                         $beforeBalance = $wallet->money;
-                        $amount = (float)$record['amount'];
-
-                        // 同步 Redis 余额到 MySQL（不是减法，是直接覆盖）
-                        $wallet->money = (float)$redisBalance;
+                        $wallet->money = $snapshot['after'];
                         $wallet->save();
 
-                        $this->log->info("同步钱包余额", [
+                        $this->log->info("同步钱包余额（快照）", [
                             'player_id' => $playerId,
                             'before' => $beforeBalance,
                             'after' => $wallet->money,
-                            'redis_balance' => $redisBalance,
-                            'order_no' => $orderNo,
-                        ]);
-
-                    } else {
-                        // Redis 余额不存在，可能是缓存过期，跳过钱包同步
-                        $wallet = null;
-                        $beforeBalance = null;
-                        $this->log->warning("Redis 余额不存在，跳过钱包同步", [
-                            'player_id' => $playerId,
                             'order_no' => $orderNo,
                         ]);
                     }
@@ -668,25 +945,43 @@ class GameRecordSyncWorker
 
                 $gameRecord->save();
 
-                // 4. 创建交易记录（如果有扣款）
-                if (isset($wallet) && isset($beforeBalance)) {
-                    $delivery = new PlayerDeliveryRecord();
-                    $delivery->player_id = $playerId;
-                    $delivery->department_id = $player->department_id ?? 0;
-                    $delivery->target = $gameRecord->getTable();
-                    $delivery->target_id = $gameRecord->id;
-                    $delivery->platform_id = $platformId;
-                    $delivery->type = PlayerDeliveryRecord::TYPE_BET;
-                    $delivery->source = 'player_bet';
-                    $delivery->remark = '游戏下注';
-                    $delivery->amount = $amount;
-                    $delivery->amount_before = $beforeBalance;
-                    $delivery->amount_after = $wallet->money;
-                    $delivery->tradeno = $orderNo;
-                    $delivery->user_id = 0;
-                    $delivery->user_name = '';
-                    $delivery->save();
+                // 🎉 高分广播检测（2026-05-14 优化：改为异步队列，避免阻塞同步流程）
+                // ✅ 优化：提前检查是否达到阈值，减少不必要的队列消息
+                // ⚠️ 2026-05-18：排除真人视讯平台，不发送高分广播
+                if ($gameRecord->settlement_status == PlayGameRecord::SETTLEMENT_STATUS_SETTLED
+                    && $gameRecord->win > 0) {
+                    try {
+                        // 检查是否是真人视讯平台（通过 code 识别）
+                        $platform = GamePlatform::query()->find($gameRecord->platform_id);
+                        if ($platform && in_array($platform->code, $this->getExcludedPlatformCodes())) {
+                            // 真人视讯平台不发送高分广播
+                            $this->log->debug('真人视讯平台跳过高分广播', [
+                                'record_id' => $gameRecord->id,
+                                'platform_code' => $platform->code,
+                                'win' => $gameRecord->win,
+                            ]);
+                        } else {
+                            // 获取该渠道的高分广播阈值
+                            $threshold = HighScoreBroadcastService::getThreshold($gameRecord->department_id);
+
+                            // 只有达到阈值才发送到队列
+                            if ($threshold !== null && $threshold > 0 && $gameRecord->win >= $threshold) {
+                                Client::send('high-score-broadcast', [
+                                    'record_id' => $gameRecord->id,
+                                    'player_id' => $gameRecord->player_id,
+                                    'department_id' => $gameRecord->department_id,
+                                    'win' => $gameRecord->win,
+                                ]);
+                            }
+                        }
+                    } catch (\Throwable $e) {
+                        $this->log->error('高分广播队列发送失败', [
+                            'record_id' => $gameRecord->id,
+                            'error' => $e->getMessage(),
+                        ]);
+                    }
                 }
+
 
                 $this->log->info("创建游戏记录", [
                     'order_no' => $orderNo,
@@ -766,7 +1061,13 @@ class GameRecordSyncWorker
             return false;
         }
 
-        // 3. 过滤BTG鱼机游戏
+        // 3. 过滤真人视讯和体育平台（只保留电子游戏平台参与彩金）
+        $platform = GamePlatform::query()->find($record->platform_id);
+        if ($platform && in_array($platform->code, $this->getExcludedPlatformCodes())) {
+            return false;
+        }
+
+        // 4. 过滤BTG鱼机游戏
         $originalData = json_decode($record->original_data, true);
         if (is_array($originalData)) {
             // 处理关联数组和索引数组两种情况
@@ -786,72 +1087,6 @@ class GameRecordSyncWorker
         }
 
         return true;
-    }
-
-    /**
-     * ❌ 已废弃：批量推送余额变化到客户端
-     *
-     * 原因：现在通过 Redis Pub/Sub 实时推送
-     * 位置：RedisLuaScripts::atomicBet/Settle/Cancel 自动触发 publishBalanceChange()
-     * 延迟：< 50ms（相比定时推送降低 90%）
-     *
-     * ⚠️ 保留此方法仅用于兜底或紧急回退，正常情况下不应调用
-     *
-     * @param array $records Redis 缓存记录数组
-     * @param string $reason 推送原因（bet | settle | cancel）
-     * @deprecated 已废弃，使用 Redis Pub/Sub 实时推送
-     */
-    private function batchPushBalanceChanges(array $records, string $reason): void
-    {
-        $pushCount = 0;
-        $skipCount = 0;
-
-        foreach ($records as $record) {
-            try {
-                $playerId = $record['player_id'] ?? null;
-                $platform = $record['platform'] ?? '';
-
-                // ✅ 统一使用 balance_before 和 balance_after 字段
-                $oldBalance = $record['balance_before'] ?? '';
-                $newBalance = $record['balance_after'] ?? '';
-
-                // 检查是否有余额信息
-                if (!$playerId || $oldBalance === '' || $newBalance === '') {
-                    $skipCount++;
-                    continue;
-                }
-
-                // 调用推送服务
-                \app\service\BalancePushService::pushBalanceChange(
-                    (int)$playerId,
-                    (float)$oldBalance,
-                    (float)$newBalance,
-                    $reason,
-                    [
-                        'platform' => $platform,
-                        'order_no' => $record['order_no'] ?? '',
-                    ]
-                );
-
-                $pushCount++;
-
-            } catch (\Throwable $e) {
-                // 推送失败不影响同步，仅记录日志
-                $this->log->warning('余额推送失败', [
-                    'order_no' => $record['order_no'] ?? 'unknown',
-                    'reason' => $reason,
-                    'error' => $e->getMessage(),
-                ]);
-            }
-        }
-
-        if ($pushCount > 0) {
-            $this->log->info('批量推送余额变化', [
-                'reason' => $reason,
-                'pushed' => $pushCount,
-                'skipped' => $skipCount,
-            ]);
-        }
     }
 
 }

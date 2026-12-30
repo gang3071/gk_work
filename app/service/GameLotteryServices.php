@@ -2,6 +2,8 @@
 
 namespace app\service;
 
+use app\model\Game;
+use app\model\GameContent;
 use app\model\GameExtend;
 use app\model\GameLottery;
 use app\model\Notice;
@@ -89,18 +91,15 @@ local processed = 0
 for i, pool in ipairs(pools) do
     local lottery_id = tostring(pool.id)
     local add_amount = tonumber(pool.add_amount) or 0
-    local stat_increment = tonumber(pool.stat_increment) or 0
 
     if add_amount > 0 then
         redis.call('INCRBYFLOAT', 'game_lottery_amount:' .. lottery_id, add_amount)
         processed = processed + 1
     end
 
-    if stat_increment > 0 then
-        redis.call('INCRBY', 'game_lottery_stats:total:' .. lottery_id, stat_increment)
-        redis.call('INCRBY', 'game_lottery_stats:daily:total:' .. lottery_id .. ':' .. current_date, stat_increment)
-        redis.call('EXPIRE', 'game_lottery_stats:daily:total:' .. lottery_id .. ':' .. current_date, 172800)
-    end
+    -- ❌ 删除统计逻辑：统计应该由 incrementLotteryStats 方法统一处理
+    -- 原逻辑会导致重复统计：addLotteryPool 按金额统计 + incrementLotteryStats 按次数统计
+    -- 修复时间：2026-05-13
 end
 
 return processed
@@ -108,6 +107,7 @@ LUA;
 
     /**
      * Lua 脚本的 SHA1 缓存（EVALSHA 优化）
+     * ⚠️ 修改 LUA_BATCH_ADD_LOTTERY 后需要重启服务以重新加载脚本
      * @var string|null
      */
     private static ?string $luaScriptSha = null;
@@ -273,6 +273,34 @@ LUA;
         $cachedList = Cache::get(self::CACHE_KEY_LOTTERY_LIST);
 
         if (empty($cachedList)) {
+            // 🔍 先查询数据库中所有彩金的状态（用于诊断）
+            $allLotteries = GameLottery::query()
+                ->select(['id', 'name', 'status', 'deleted_at', 'win_ratio'])
+                ->get();
+
+            $megaGrandStatus = [];
+            foreach ($allLotteries as $item) {
+                if (in_array($item->id, [19, 20])) { // MEGA=19, GRAND=20
+                    $megaGrandStatus[] = [
+                        'id' => $item->id,
+                        'name' => $item->name,
+                        'status' => $item->status,
+                        'deleted_at' => $item->deleted_at,
+                        'deleted_at_type' => gettype($item->deleted_at),
+                        'deleted_at_is_null' => is_null($item->deleted_at),
+                        'deleted_at_value' => $item->deleted_at === '' ? '(empty string)' : $item->deleted_at,
+                        'win_ratio' => $item->win_ratio,
+                    ];
+                }
+            }
+
+            if (!empty($megaGrandStatus)) {
+                $this->log->info('🔍 [MEGA/GRAND] 数据库原始状态', [
+                    'all_count' => $allLotteries->count(),
+                    'mega_grand_status' => $megaGrandStatus,
+                ]);
+            }
+
             $this->lotteryList = GameLottery::query()
                 ->select([
                     'id',
@@ -305,6 +333,29 @@ LUA;
                 'ids' => $this->lotteryList->pluck('id')->toArray(),
             ]);
 
+            // 🔍 检查 MEGA 和 GRAND 是否在加载的列表中
+            $megaGrandLoaded = [];
+            foreach ($this->lotteryList as $item) {
+                if (in_array($item->id, [19, 20])) {
+                    $megaGrandLoaded[] = [
+                        'id' => $item->id,
+                        'name' => $item->name,
+                        'win_ratio' => $item->win_ratio,
+                    ];
+                }
+            }
+
+            if (count($megaGrandStatus) > 0 && count($megaGrandLoaded) === 0) {
+                $this->log->error('🔍 [MEGA/GRAND] 数据库中存在但未被加载！', [
+                    'reason' => '可能是 status != 1 或 deleted_at 不为 NULL',
+                    'database_status' => $megaGrandStatus,
+                ]);
+            } elseif (count($megaGrandLoaded) > 0) {
+                $this->log->info('🔍 [MEGA/GRAND] 成功加载到彩金列表', [
+                    'loaded' => $megaGrandLoaded,
+                ]);
+            }
+
             // 缓存为数组以减少序列化开销
             Cache::set(self::CACHE_KEY_LOTTERY_LIST, $this->lotteryList->toArray(), self::CACHE_TTL_LOTTERY);
         } else {
@@ -315,6 +366,26 @@ LUA;
                 'count' => count($this->lotteryList),
                 'ids' => $this->lotteryList->pluck('id')->toArray(),
             ]);
+
+            // 🔍 检查缓存中是否有 MEGA/GRAND
+            $megaGrandInCache = [];
+            foreach ($this->lotteryList as $item) {
+                if (in_array($item->id, [19, 20])) {
+                    $megaGrandInCache[] = [
+                        'id' => $item->id,
+                        'name' => $item->name,
+                        'win_ratio' => $item->win_ratio,
+                    ];
+                }
+            }
+
+            if (!empty($megaGrandInCache)) {
+                $this->log->info('🔍 [MEGA/GRAND] 从缓存加载', [
+                    'loaded' => $megaGrandInCache,
+                ]);
+            } else {
+                $this->log->warning('🔍 [MEGA/GRAND] 缓存中不存在，可能是旧缓存');
+            }
         }
 
         return $this;
@@ -362,6 +433,28 @@ LUA;
 
         $lotteryList = $this->lotteryList;
 
+        // 🔍 针对 MEGA 和 GRAND 的调试日志
+        $megaGrandIds = [19, 20]; // MEGA=19, GRAND=20
+        $megaGrandInList = [];
+        foreach ($lotteryList as $item) {
+            if (in_array($item->id, $megaGrandIds)) {
+                $megaGrandInList[] = [
+                    'id' => $item->id,
+                    'name' => $item->name,
+                    'win_ratio' => $item->win_ratio,
+                    'base_bet_amount' => $item->base_bet_amount,
+                ];
+            }
+        }
+        if (!empty($megaGrandInList)) {
+            $this->log->info('🔍 [MEGA/GRAND] 彩金检查开始', [
+                'play_game_record_id' => $playGameRecordId,
+                'bet' => $bet,
+                'lottery_list_count' => count($lotteryList),
+                'mega_grand_found' => $megaGrandInList,
+            ]);
+        }
+
         // ✅ 性能优化（2026-04-09）：批量获取所有彩金池的爆彩状态，减少 Redis 网络往返
         $burstInfoMap = $this->getBatchBurstInfo($lotteryList);
 
@@ -370,6 +463,19 @@ LUA;
             try {
                 // 检查是否应该处理这个彩金
                 if (!$this->shouldCheckLottery($lottery, $bet)) {
+                    // 🔍 针对 MEGA 和 GRAND 的调试日志
+                    if (in_array($lottery->id, $megaGrandIds)) {
+                        $participateTimes = $lottery->base_bet_amount > 0
+                            ? intval(floor($bet / $lottery->base_bet_amount))
+                            : 0;
+                        $this->log->warning('🔍 [MEGA/GRAND] 未通过 shouldCheckLottery 检查', [
+                            'lottery_id' => $lottery->id,
+                            'lottery_name' => $lottery->name,
+                            'bet' => $bet,
+                            'base_bet_amount' => $lottery->base_bet_amount,
+                            'participate_times' => $participateTimes,
+                        ]);
+                    }
                     continue;
                 }
 
@@ -584,6 +690,9 @@ LUA;
         int         $playGameRecordId
     ): void
     {
+        $megaGrandIds = [19, 20]; // MEGA=19, GRAND=20
+        $isMegaGrand = in_array($lottery->id, $megaGrandIds);
+
         // 冷却期检查：该彩金中奖后半小时内不再触发中奖
         if ($this->isInCooldown($lottery->id)) {
             $remainingTime = $this->getCooldownRemainingTime($lottery->id);
@@ -593,15 +702,44 @@ LUA;
                 'remaining_seconds' => $remainingTime,
                 'remaining_minutes' => round($remainingTime / 60, 1),
             ]);
+            // 🔍 针对 MEGA 和 GRAND 的调试日志
+            if ($isMegaGrand) {
+                $this->log->warning('🔍 [MEGA/GRAND] 在冷却期，跳过检查', [
+                    'lottery_id' => $lottery->id,
+                    'lottery_name' => $lottery->name,
+                    'remaining_minutes' => round($remainingTime / 60, 1),
+                ]);
+            }
             return;
         }
 
         // 应用爆彩概率倍数到中奖检查
-        $adjustedWinRatio = bcmul($lottery->win_ratio, $burstInfo['multiplier'], 8);
+        // 🔧 修复：使用9位精度匹配decimal(10,9)字段，避免精度丢失（2026-05-11）
+        // 🔧 修复：使用sprintf格式化，避免科学计数法导致bcmul报错（2026-05-11）
+        $winRatioStr = sprintf("%.9f", $lottery->win_ratio);
+        $multiplierStr = sprintf("%.9f", $burstInfo['multiplier']);
+        $adjustedWinRatio = bcmul($winRatioStr, $multiplierStr, 9);
+
+        // 🔍 针对 MEGA 和 GRAND 的调试日志
+        if ($isMegaGrand) {
+            $this->log->info('🔍 [MEGA/GRAND] 进入概率检查', [
+                'play_game_record_id' => $playGameRecordId,
+                'lottery_id' => $lottery->id,
+                'lottery_name' => $lottery->name,
+                'bet' => $bet,
+                'base_bet_amount' => $lottery->base_bet_amount,
+                'participate_times' => $participateTimes,
+                'original_win_ratio' => $lottery->win_ratio,
+                'win_ratio_str' => $winRatioStr,
+                'burst_multiplier' => $burstInfo['multiplier'],
+                'adjusted_win_ratio' => $adjustedWinRatio,
+                'adjusted_win_ratio_float' => (float)$adjustedWinRatio,
+            ]);
+        }
 
         // 记录理论检查次数（用于准确评估概率配置）
         // 即使中途中奖退出，也应该记录完整的检查机会数，这样统计才能反映真实概率
-        $this->incrementLotteryStats($lottery->id, 'total', $participateTimes);
+        $this->incrementLotteryStats($lottery->id, 'total', $participateTimes, $playGameRecordId, $bet, $lottery->base_bet_amount);
 
         // ✅ 性能优化（2026-04-09）：对象复用，避免循环内重复创建对象
         $service = new LotteryProbabilityService();
@@ -610,6 +748,18 @@ LUA;
         for ($i = 1; $i <= $participateTimes; $i++) {
             $result = $service->checkSmart($adjustedWinRatio);
 
+            // 🔍 针对 MEGA 和 GRAND 的调试日志 - 记录每次检查
+            if ($isMegaGrand) {
+                $this->log->info('🔍 [MEGA/GRAND] 概率检查结果', [
+                    'lottery_id' => $lottery->id,
+                    'lottery_name' => $lottery->name,
+                    'attempt' => $i,
+                    'total_attempts' => $participateTimes,
+                    'result' => $result ? 'WIN' : 'LOSE',
+                    'adjusted_win_ratio' => $adjustedWinRatio,
+                ]);
+            }
+
             // 计算彩金金额（包含rate、double、max逻辑）
             $isDoubled = false;
             $amount = $this->calculateBurstAmount($lottery, $isDoubled);
@@ -617,10 +767,11 @@ LUA;
             // 彩金倍数标记（只由双倍派彩决定，爆彩只影响概率不影响金额倍数）
             $lotteryMultiple = $isDoubled ? 2 : 1;
 
+
             // 检查中奖条件
             if ($result && $amount > 0) {
                 // 记录中奖次数统计
-                $this->incrementLotteryStats($lottery->id, 'win', 1);
+                $this->incrementLotteryStats($lottery->id, 'win', 1, $playGameRecordId, $bet, $lottery->base_bet_amount);
 
                 // 获取统计数据用于日志
                 $stats = $this->getLotteryStats($lottery->id);
@@ -648,7 +799,6 @@ LUA;
                     'stats_daily_wins' => $stats['daily_win'],
                     'stats_daily_win_rate' => $stats['daily_win_rate'],
                 ]);
-
                 try {
                     $distributed = $this->tryDistributeLottery($lottery, $amount, $lotteryMultiple, $bet, $playGameRecordId, $burstInfo, $i, $participateTimes, $isDoubled);
                 } catch (PushException $e) {
@@ -680,52 +830,221 @@ LUA;
 
                 // 跳出当前彩金的检查循环，继续检查下一个彩金
                 break;
+            } else {
+                // 🔍 针对 MEGA 和 GRAND 的调试日志 - 记录为什么没有中奖
+                if ($isMegaGrand && $result) {
+                    $this->log->warning('🔍 [MEGA/GRAND] 概率检查通过但金额为0，未中奖', [
+                        'lottery_id' => $lottery->id,
+                        'lottery_name' => $lottery->name,
+                        'attempt' => $i,
+                        'result' => $result,
+                        'amount' => $amount,
+                        'reason' => $amount <= 0 ? '金额 <= 0' : '概率检查未通过',
+                    ]);
+                }
             }
         }
     }
 
     /**
-     * 增加彩金统计数据
+     * 增加彩金统计数据（带惰性清理）
      * @param int $lotteryId
      * @param string $type total|win
      * @param int $count
+     * @param int $playGameRecordId 押注记录ID（用于日志追踪）
+     * @param float $bet 押注金额
+     * @param float $baseBetAmount 基础押注金额
      * @return void
      */
-    private function incrementLotteryStats(int $lotteryId, string $type, int $count = 1): void
+    private function incrementLotteryStats(int $lotteryId, string $type, int $count = 1, int $playGameRecordId = 0, float $bet = 0, float $baseBetAmount = 0): void
     {
         try {
             $redis = \support\Redis::connection()->client();
             $today = date('Y-m-d');
 
-            if ($type === 'total') {
-                // 总开奖次数
-                $newTotal = $redis->incrBy(self::REDIS_KEY_LOTTERY_STATS_TOTAL . $lotteryId, $count);
-                // 每日开奖次数（24小时过期）
-                $dailyKey = self::REDIS_KEY_LOTTERY_STATS_DAILY_TOTAL . $lotteryId . ':' . $today;
-                $newDailyTotal = $redis->incrBy($dailyKey, $count);
-                $redis->expire($dailyKey, 86400 * 2); // 保留2天
+            // 获取彩金名称
+            $lotteryName = $this->getLotteryName($lotteryId);
 
-                // 获取彩金名称
-                $lotteryName = $this->getLotteryName($lotteryId);
+            // 获取清除时间标记
+            $clearTimeKey = 'game_lottery_stats:clear_time:' . $lotteryId;
+            $currentClearTime = $redis->get($clearTimeKey) ?: '';
+
+            if ($type === 'total') {
+                // 使用 Lua 脚本实现惰性清理 + 原子累加
+                $statsKey = self::REDIS_KEY_LOTTERY_STATS_TOTAL . $lotteryId;
+                $dailyKey = self::REDIS_KEY_LOTTERY_STATS_DAILY_TOTAL . $lotteryId . ':' . $today;
+                $versionKey = $statsKey . ':version'; // 版本键，记录上次累加时的清除时间
+
+                // Lua 脚本：检查版本，必要时清零，然后累加
+                $luaScript = <<<'LUA'
+local stats_key = KEYS[1]
+local daily_key = KEYS[2]
+local version_key = KEYS[3]
+
+local increment = tonumber(ARGV[1])
+local current_clear_time = ARGV[2]
+local ttl = tonumber(ARGV[3])
+
+-- 获取旧值（用于日志）
+local old_total = tonumber(redis.call('GET', stats_key) or 0)
+local old_daily = tonumber(redis.call('GET', daily_key) or 0)
+
+-- 获取版本（上次累加时的清除时间）
+local last_version = redis.call('GET', version_key) or ''
+
+local was_cleared = 0
+-- 如果版本不匹配，说明发生了清除，需要先清零
+if last_version ~= current_clear_time then
+    redis.call('SET', stats_key, 0)
+    redis.call('SET', daily_key, 0)
+    redis.call('SET', version_key, current_clear_time)
+    old_total = 0
+    old_daily = 0
+    was_cleared = 1
+end
+
+-- 累加统计
+local new_total = redis.call('INCRBY', stats_key, increment)
+local new_daily = redis.call('INCRBY', daily_key, increment)
+redis.call('EXPIRE', daily_key, ttl)
+
+return {old_total, new_total, old_daily, new_daily, was_cleared}
+LUA;
+
+                $result = $redis->eval($luaScript, [
+                    $statsKey,
+                    $dailyKey,
+                    $versionKey,
+                    $count,
+                    $currentClearTime,
+                    86400 * 2 // TTL: 2天
+                ], 3); // 3 个 KEYS
+
+                $oldTotal = (int)$result[0];
+                $newTotal = (int)$result[1];
+                $oldDailyTotal = (int)$result[2];
+                $newDailyTotal = (int)$result[3];
+                $wasCleared = (int)$result[4];
+
+                // 📊 记录统计变化日志
+                $logData = [
+                    'play_game_record_id' => $playGameRecordId,
+                    'lottery_id' => $lotteryId,
+                    'lottery_name' => $lotteryName,
+                    'bet' => $bet,
+                    'base_bet_amount' => $baseBetAmount,
+                    'participate_times' => $count,
+                    'increment' => $count,
+                    'total_before' => $oldTotal,
+                    'total_after' => $newTotal,
+                    'total_change' => '+' . $count,
+                    'daily_before' => $oldDailyTotal,
+                    'daily_after' => $newDailyTotal,
+                    'date' => $today,
+                ];
+
+                // 如果发生了惰性清理，记录日志
+                if ($wasCleared === 1) {
+                    $logData['lazy_cleared'] = true;
+                    $logData['clear_time'] = $currentClearTime;
+                    $this->log->warning('🔄 检测到统计已清除，自动重置为0', $logData);
+                } else {
+                    $this->log->info('📊 彩金统计增加 [Total]', $logData);
+                }
+
             } elseif ($type === 'win') {
-                // 总中奖次数
-                $newWin = $redis->incrBy(self::REDIS_KEY_LOTTERY_STATS_WIN . $lotteryId, $count);
-                // 每日中奖次数（24小时过期）
+                // 使用 Lua 脚本实现惰性清理 + 原子累加
+                $statsKey = self::REDIS_KEY_LOTTERY_STATS_WIN . $lotteryId;
                 $dailyKey = self::REDIS_KEY_LOTTERY_STATS_DAILY_WIN . $lotteryId . ':' . $today;
-                $newDailyWin = $redis->incrBy($dailyKey, $count);
-                $redis->expire($dailyKey, 86400 * 2); // 保留2天
+                $versionKey = $statsKey . ':version'; // 版本键
+
+                // 使用相同的 Lua 脚本
+                $luaScript = <<<'LUA'
+local stats_key = KEYS[1]
+local daily_key = KEYS[2]
+local version_key = KEYS[3]
+
+local increment = tonumber(ARGV[1])
+local current_clear_time = ARGV[2]
+local ttl = tonumber(ARGV[3])
+
+local old_total = tonumber(redis.call('GET', stats_key) or 0)
+local old_daily = tonumber(redis.call('GET', daily_key) or 0)
+
+local last_version = redis.call('GET', version_key) or ''
+
+local was_cleared = 0
+if last_version ~= current_clear_time then
+    redis.call('SET', stats_key, 0)
+    redis.call('SET', daily_key, 0)
+    redis.call('SET', version_key, current_clear_time)
+    old_total = 0
+    old_daily = 0
+    was_cleared = 1
+end
+
+local new_total = redis.call('INCRBY', stats_key, increment)
+local new_daily = redis.call('INCRBY', daily_key, increment)
+redis.call('EXPIRE', daily_key, ttl)
+
+return {old_total, new_total, old_daily, new_daily, was_cleared}
+LUA;
+
+                $result = $redis->eval($luaScript, [
+                    $statsKey,
+                    $dailyKey,
+                    $versionKey,
+                    $count,
+                    $currentClearTime,
+                    86400 * 2
+                ], 3);
+
+                $oldWin = (int)$result[0];
+                $newWin = (int)$result[1];
+                $oldDailyWin = (int)$result[2];
+                $newDailyWin = (int)$result[3];
+                $wasCleared = (int)$result[4];
 
                 // 获取累计开奖次数用于计算中奖率
                 $totalChecks = (int)$redis->get(self::REDIS_KEY_LOTTERY_STATS_TOTAL . $lotteryId) ?: 0;
-                $winRate = $totalChecks > 0 ? round(($newWin / $totalChecks) * 100, 4) : 0;
+                $oldWinRate = $totalChecks > 0 && $oldWin > 0 ? round(($oldWin / $totalChecks) * 100, 4) : 0;
+                $newWinRate = $totalChecks > 0 ? round(($newWin / $totalChecks) * 100, 4) : 0;
 
-                // 获取彩金名称
-                $lotteryName = $this->getLotteryName($lotteryId);
+                // 📊 记录统计变化日志
+                $logData = [
+                    'play_game_record_id' => $playGameRecordId,
+                    'lottery_id' => $lotteryId,
+                    'lottery_name' => $lotteryName,
+                    'bet' => $bet,
+                    'base_bet_amount' => $baseBetAmount,
+                    'increment' => $count,
+                    'win_before' => $oldWin,
+                    'win_after' => $newWin,
+                    'win_change' => '+' . $count,
+                    'daily_win_before' => $oldDailyWin,
+                    'daily_win_after' => $newDailyWin,
+                    'total_checks' => $totalChecks,
+                    'win_rate_before' => $oldWinRate . '%',
+                    'win_rate_after' => $newWinRate . '%',
+                    'date' => $today,
+                ];
+
+                if ($wasCleared === 1) {
+                    $logData['lazy_cleared'] = true;
+                    $logData['clear_time'] = $currentClearTime;
+                    $this->log->warning('🔄 检测到统计已清除，自动重置为0', $logData);
+                } else {
+                    $this->log->info('📊 彩金统计增加 [Win]', $logData);
+                }
             }
         } catch (\Exception $e) {
             $this->log->error('记录彩金统计失败', [
+                'play_game_record_id' => $playGameRecordId,
                 'lottery_id' => $lotteryId,
                 'type' => $type,
+                'count' => $count,
+                'bet' => $bet,
+                'base_bet_amount' => $baseBetAmount,
                 'error' => $e->getMessage(),
             ]);
         }
@@ -874,7 +1193,8 @@ LUA;
             $beforeAmount = WalletService::getBalance($this->player->id);
 
             // 2. 使用 WalletService 原子性加款（Redis）
-            $newBalance = WalletService::atomicIncrement($this->player->id, $amount);
+            $incrementResult = WalletService::atomicIncrement($this->player->id, $amount);
+            $newBalance = $incrementResult['balance'];
 
             // 3. 同步到数据库（冷备份）
             $machineWallet = $this->player->machine_wallet()->lockForUpdate()->first();
@@ -1083,6 +1403,14 @@ LUA;
         bool                $isDoubled = false
     ): void
     {
+        // 懒加载 channel 关系（只在中奖时才查询）
+        if (!$this->player->relationLoaded('channel')) {
+            $this->player->load('channel');
+        }
+
+        // 获取玩家渠道的默认语言（使用 nullsafe 操作符避免 channel 为 null 时报错）
+        $channelLang = $this->player->channel?->lang ?? 'zh-TW';
+
         // 获取游戏名称或机台信息
         $gameName = '';
         $machineInfo = '';
@@ -1095,12 +1423,12 @@ LUA;
                     ->first();
 
                 if ($playGameRecord) {
-                    $gameExtend = GameExtend::query()
-                        ->where('platform_id', $playGameRecord->platform_id)
-                        ->where('code', $playGameRecord->game_code)
-                        ->first();
-
-                    $gameName = $gameExtend->name ?? '';
+                    // 根据渠道语言获取游戏名称
+                    $gameName = $this->getLocalizedGameName(
+                        $playGameRecord->platform_id,
+                        $playGameRecord->game_code,
+                        $channelLang
+                    );
                 }
             }
         } elseif ($record->source == PlayerLotteryRecord::SOURCE_MACHINE) {
@@ -1151,27 +1479,16 @@ LUA;
             'notice_num' => Notice::query()->where('player_id', $this->player->id)->where('status', 0)->count('*')
         ]);
 
-        // 构建广播内容
-        $doubleText = $isDoubled ? '【雙倍】' : '';
-        if ($record->source == PlayerLotteryRecord::SOURCE_GAME) {
-            // 电子游戏
-            $contentText = sprintf(
-                '恭喜玩家在電子遊戲%s %s 中贏得 %s%d 彩金！',
-                $gameName ? '【' . $gameName . '】' : '',
-                $lottery->name,
-                $doubleText,
-                $record->amount
-            );
-        } else {
-            // 实体机台
-            $contentText = sprintf(
-                '恭喜玩家在機台 %s %s 中贏得 %s%d 彩金！',
-                $machineInfo,
-                $lottery->name,
-                $doubleText,
-                $record->amount
-            );
-        }
+        // 构建广播内容（多语言）
+        $messages = $this->getWinningMessages(
+            $channelLang,
+            $record->source,
+            $gameName,
+            $machineInfo,
+            $lottery->name,
+            $record->amount,
+            $isDoubled
+        );
 
         // 发送全频道广播
         $broadcastMessage = [
@@ -1192,8 +1509,8 @@ LUA;
             'source' => $record->source,
             'game_name' => $gameName,
             'machine_info' => $machineInfo,
-            'title' => '🎊 恭喜玩家中獎！',
-            'content' => $contentText,
+            'title' => $messages['title'],
+            'content' => $messages['content'],
         ];
 
         // 发送到广播频道
@@ -1211,6 +1528,17 @@ LUA;
      */
     public function sendNotice($recordId, $lotteryName): Notice
     {
+        // 懒加载 channel 关系
+        if (!$this->player->relationLoaded('channel')) {
+            $this->player->load('channel');
+        }
+
+        // 获取玩家渠道语言（使用 nullsafe 操作符避免 channel 为 null 时报错）
+        $channelLang = $this->player->channel?->lang ?? 'zh-TW';
+
+        // 获取多语言通知文本
+        $noticeTexts = $this->getNoticeTexts($channelLang, $lotteryName);
+
         // 发送站内信
         $notice = new Notice();
         $notice->department_id = $this->player->department_id;
@@ -1219,8 +1547,8 @@ LUA;
         $notice->type = Notice::TYPE_LOTTERY;
         $notice->receiver = Notice::RECEIVER_PLAYER;
         $notice->is_private = 1;
-        $notice->title = '彩金派彩';
-        $notice->content = '恭喜您在電子遊戲中獲得' . $lotteryName . '的彩金獎勵彩金金額';
+        $notice->title = $noticeTexts['title'];
+        $notice->content = $noticeTexts['content'];
         $notice->save();
 
         return $notice;
@@ -1434,6 +1762,9 @@ LUA;
      */
     private function calculateBurstAmount(GameLottery $lottery, bool &$isDoubled = false): float
     {
+        $megaGrandIds = [19, 20]; // MEGA=19, GRAND=20
+        $isMegaGrand = in_array($lottery->id, $megaGrandIds);
+
         // 1. 根据rate计算派彩金额（默认100%全派）
         $rate = $lottery->rate > 0 ? $lottery->rate : 100;
         $amount = bcmul($lottery->amount, bcdiv($rate, 100, 4), 2);
@@ -1453,7 +1784,35 @@ LUA;
         }
 
         // 4. 发放金额向下取整（只保留整数位）
+        $amountBeforeFloor = $amount;
         $amount = floor($amount);
+
+        // 🔍 针对 MEGA 和 GRAND 的金额计算日志
+        if ($isMegaGrand) {
+            $this->log->info('🔍 [MEGA/GRAND] 金额计算详情', [
+                'lottery_id' => $lottery->id,
+                'lottery_name' => $lottery->name,
+                'pool_amount' => $lottery->amount,
+                'rate' => $rate . '%',
+                'amount_after_rate' => bcmul($lottery->amount, bcdiv($rate, 100, 4), 2),
+                'is_doubled' => $isDoubled,
+                'amount_before_floor' => $amountBeforeFloor,
+                'amount_after_floor' => $amount,
+                'max_status' => $lottery->max_status,
+                'max_amount' => $lottery->max_amount,
+                'double_status' => $lottery->double_status,
+                'double_amount' => $lottery->double_amount,
+            ]);
+
+            if ($amount <= 0) {
+                $this->log->error('🔍 [MEGA/GRAND] 金额 <= 0，即使中奖也不会发放！', [
+                    'lottery_id' => $lottery->id,
+                    'lottery_name' => $lottery->name,
+                    'final_amount' => $amount,
+                    'reason' => '向下取整后为 0',
+                ]);
+            }
+        }
 
         return (float)$amount;
     }
@@ -1592,7 +1951,8 @@ LUA;
             $poolsData[] = [
                 'id' => $lottery->id,
                 'add_amount' => (float)$addAmount,
-                'stat_increment' => (int)bcmul($bet, 1, 0), // 下注金额作为统计权重
+                // ❌ 删除 stat_increment：统计由 incrementLotteryStats 统一处理
+                // 修复时间：2026-05-13
             ];
         }
 
@@ -1802,6 +2162,232 @@ LUA;
                 'lottery_id' => $lotteryId,
                 'error' => $e->getMessage(),
             ]);
+        }
+    }
+
+    /**
+     * 获取站内通知文本（多语言）
+     * @param string $lang 语言代码
+     * @param string $lotteryName 彩金名称
+     * @return array ['title' => string, 'content' => string]
+     */
+    private function getNoticeTexts(string $lang, string $lotteryName): array
+    {
+        $translations = [
+            'zh-TW' => [
+                'title' => '彩金派彩',
+                'content' => '恭喜您在電子遊戲中獲得' . $lotteryName . '的彩金獎勵彩金金額',
+            ],
+            'zh-CN' => [
+                'title' => '彩金派彩',
+                'content' => '恭喜您在电子游戏中获得' . $lotteryName . '的彩金奖励彩金金额',
+            ],
+            'en' => [
+                'title' => 'Jackpot Payout',
+                'content' => 'Congratulations! You won the ' . $lotteryName . ' jackpot in the game!',
+            ],
+            'th' => [
+                'title' => 'การจ่ายแจ็คพอต',
+                'content' => 'ยินดีด้วย! คุณได้รับรางวัลแจ็คพอต ' . $lotteryName . ' ในเกม!',
+            ],
+            'vi' => [
+                'title' => 'Trả thưởng Jackpot',
+                'content' => 'Chúc mừng! Bạn đã thắng jackpot ' . $lotteryName . ' trong trò chơi!',
+            ],
+        ];
+
+        // 默认使用繁体中文
+        return $translations[$lang] ?? $translations['zh-TW'];
+    }
+
+    /**
+     * 获取中奖广播消息（多语言）
+     * @param string $lang 语言代码
+     * @param int $source 来源（1=电子游戏, 2=实体机台）
+     * @param string $gameName 游戏名称
+     * @param string $machineInfo 机台信息
+     * @param string $lotteryName 彩金名称
+     * @param float $amount 中奖金额
+     * @param bool $isDoubled 是否双倍
+     * @return array ['title' => string, 'content' => string]
+     */
+    private function getWinningMessages(
+        string $lang,
+        int    $source,
+        string $gameName,
+        string $machineInfo,
+        string $lotteryName,
+        float  $amount,
+        bool   $isDoubled
+    ): array
+    {
+        // 多语言文本配置
+        $translations = [
+            'zh-TW' => [
+                'title' => '🎊 恭喜玩家中獎！',
+                'double' => '【雙倍】',
+                'game_template' => '恭喜玩家在電子遊戲%s %s 中贏得 %s%.0f 彩金！',
+                'machine_template' => '恭喜玩家在機台 %s %s 中贏得 %s%.0f 彩金！',
+            ],
+            'zh-CN' => [
+                'title' => '🎊 恭喜玩家中奖！',
+                'double' => '【双倍】',
+                'game_template' => '恭喜玩家在电子游戏%s %s 中赢得 %s%.0f 彩金！',
+                'machine_template' => '恭喜玩家在机台 %s %s 中赢得 %s%.0f 彩金！',
+            ],
+            'en' => [
+                'title' => '🎊 Congratulations!',
+                'double' => '[DOUBLE]',
+                'game_template' => 'Congratulations! Player won %s%.0f jackpot in game%s %s!',
+                'machine_template' => 'Congratulations! Player won %s%.0f jackpot on machine %s %s!',
+            ],
+            'th' => [
+                'title' => '🎊 ยินดีด้วย!',
+                'double' => '[สองเท่า]',
+                'game_template' => 'ยินดีด้วย! ผู้เล่นชนะแจ็คพอต %s%.0f ในเกม%s %s!',
+                'machine_template' => 'ยินดีด้วย! ผู้เล่นชนะแจ็คพอต %s%.0f บนเครื่อง %s %s!',
+            ],
+            'vi' => [
+                'title' => '🎊 Chúc mừng!',
+                'double' => '[GẤP ĐÔI]',
+                'game_template' => 'Chúc mừng! Người chơi đã thắng %s%.0f jackpot trong trò chơi%s %s!',
+                'machine_template' => 'Chúc mừng! Người chơi đã thắng %s%.0f jackpot trên máy %s %s!',
+            ],
+        ];
+
+        // 默认使用繁体中文
+        $langData = $translations[$lang] ?? $translations['zh-TW'];
+
+        // 获取双倍标记
+        $doubleText = $isDoubled ? $langData['double'] : '';
+
+        // 根据来源构建消息内容
+        if ($source == PlayerLotteryRecord::SOURCE_GAME) {
+            // 电子游戏
+            if ($lang === 'en') {
+                // 英文格式不同：把双倍和金额放前面
+                $contentText = sprintf(
+                    $langData['game_template'],
+                    $doubleText,
+                    $amount,
+                    $gameName ? ' [' . $gameName . ']' : '',
+                    $lotteryName
+                );
+            } else {
+                $contentText = sprintf(
+                    $langData['game_template'],
+                    $gameName ? '【' . $gameName . '】' : '',
+                    $lotteryName,
+                    $doubleText,
+                    $amount
+                );
+            }
+        } else {
+            // 实体机台
+            if ($lang === 'en') {
+                // 英文格式不同
+                $contentText = sprintf(
+                    $langData['machine_template'],
+                    $doubleText,
+                    $amount,
+                    $machineInfo,
+                    $lotteryName
+                );
+            } else {
+                $contentText = sprintf(
+                    $langData['machine_template'],
+                    $machineInfo,
+                    $lotteryName,
+                    $doubleText,
+                    $amount
+                );
+            }
+        }
+
+        return [
+            'title' => $langData['title'],
+            'content' => $contentText,
+        ];
+    }
+
+    /**
+     * 根据渠道语言获取本地化的游戏名称
+     * @param int $platformId 平台ID
+     * @param string $gameCode 游戏编号
+     * @param string $channelLang 渠道语言代码 (例如: zh-CN, zh-TW, en, th, vi)
+     * @return string
+     */
+    private function getLocalizedGameName(int $platformId, string $gameCode, string $channelLang): string
+    {
+        try {
+            // 1. 通过 platform_id 和 game_code 查询 GameExtend
+            $gameExtend = GameExtend::query()
+                ->where('platform_id', $platformId)
+                ->where('code', $gameCode)
+                ->first();
+
+            if (!$gameExtend) {
+                return '';
+            }
+
+            // 2. 通过 GameExtend.id 查询 Game
+            $game = Game::query()
+                ->where('game_extend_id', $gameExtend->id)
+                ->first();
+
+            if (!$game) {
+                // 如果没有 Game 配置，降级使用 GameExtend 的 name
+                return $gameExtend->name ?? '';
+            }
+
+            // 3. 一次性查询该游戏的所有语言内容（优化：减少数据库查询）
+            $gameContents = GameContent::query()
+                ->where('game_id', $game->id)
+                ->get()
+                ->keyBy('lang');
+
+            if ($gameContents->isEmpty()) {
+                // 如果没有多语言内容，降级使用 GameExtend 的 name
+                return $gameExtend->name ?? '';
+            }
+
+            // 4. 按优先级查找语言（先查目标语言，再降级）
+            $fallbackLangs = [
+                $channelLang,  // 首选：渠道语言
+                'zh-TW',       // 降级1：繁体中文
+                'en',          // 降级2：英文
+                'zh-CN',       // 降级3：简体中文
+            ];
+
+            // 去重（避免重复查找）
+            $fallbackLangs = array_unique($fallbackLangs);
+
+            foreach ($fallbackLangs as $lang) {
+                if (isset($gameContents[$lang]) && !empty($gameContents[$lang]->name)) {
+                    return $gameContents[$lang]->name;
+                }
+            }
+
+            // 5. 最后降级：返回任意语言的第一条非空记录
+            foreach ($gameContents as $content) {
+                if (!empty($content->name)) {
+                    return $content->name;
+                }
+            }
+
+            // 6. 最终降级：返回 GameExtend 的 name
+            return $gameExtend->name ?? '';
+
+        } catch (\Exception $e) {
+            // 查询失败，记录日志
+            $this->log->warning('获取本地化游戏名称失败', [
+                'platform_id' => $platformId,
+                'game_code' => $gameCode,
+                'channel_lang' => $channelLang,
+                'error' => $e->getMessage(),
+            ]);
+
+            return '';
         }
     }
 

@@ -509,12 +509,31 @@ class QTGameController
                 }
 
             } elseif ($txnType === 'CREDIT') {
+                // ✅ 修复：处理 completed 参数
+                // - completed=false: 中间步骤（如免费游戏每轮），使用独立txnId
+                // - completed=true 或未设置: 最终结算，使用betId关联下注记录
+                $completed = $params['completed'] ?? true;
+                $betId = $params['betId'] ?? null;
+
+                if ($completed === false || $completed === 'false') {
+                    // 中间步骤：每次都使用独立的txnId，允许多次CREDIT
+                    $orderNo = $txnId;
+                } else {
+                    // 最终结算：使用betId关联下注记录，如果没有则使用roundId
+                    $orderNo = $betId ?: ($params['roundId'] ?? $txnId);
+                }
+
                 // 结算派彩（Lua 原子操作）
+                // ✅ 修复：从Redis获取原始下注金额，计算正确的diff (win - bet)
+                $betRecordKey = "game:record:bet:QT:{$orderNo}";
+                $originalBetAmount = (float)\support\Redis::hGet($betRecordKey, 'amount');
+                $diffAmount = $amount - $originalBetAmount;
+
                 $luaParams = [
-                    'order_no' => $txnId,
+                    'order_no' => $orderNo,  // ✅ 使用关联的下注订单号
                     'platform_id' => $this->service->platform->id,
                     'amount' => max($amount, 0),  // 派彩金额不能为负
-                    'diff' => $amount,
+                    'diff' => $diffAmount,
                     'transaction_type' => TransactionType::SETTLE,
                     'original_data' => $params,
                 ];
@@ -531,20 +550,25 @@ class QTGameController
                 $result = RedisLuaScripts::atomicSettle($player->id, 'QT', $luaParams);
 
                 // 审计日志
-                logLuaScriptCall('settle', 'QT', $player->id, $luaParams);
+                logLuaScriptCall('settle', 'QT', $player->id, array_merge($luaParams, [
+                    'txnId' => $txnId,  // ✅ 记录CREDIT的txnId
+                    'betId' => $betId,  // ✅ 记录关联的betId
+                    'completed' => $completed,  // ✅ 记录是否为最终结算
+                ]));
 
                 // 保存结算记录到 Redis
                 if ($result['ok'] === 1) {
                     \app\service\GameRecordCacheService::saveSettle('QT', [
-                        'order_no' => $txnId,
+                        'order_no' => $orderNo,  // ✅ 使用关联的下注订单号
                         'player_id' => $player->id,
                         'platform_id' => $this->service->platform->id,
                         'amount' => max($amount, 0),
-                        'diff' => $amount,
+                        'diff' => $diffAmount,
                         'game_code' => $params['gameId'] ?? '',
                         'original_data' => $params,
                         'balance_before' => $result['old_balance'] ?? 0,
                         'balance_after' => $result['balance'],
+                        'completed' => $completed,  // ✅ 记录是否为最终结算（用于数据分析）
                     ]);
 
                     // ✅ 结算成功后检查是否爆机，如果爆机则更新状态
@@ -560,12 +584,20 @@ class QTGameController
                     'ok' => $result['ok'],
                     'balance' => $result['balance'],
                     'txnId' => $txnId,
+                    'betId' => $betId,  // ✅ 记录关联的下注ID
+                    'orderNo' => $orderNo,  // ✅ 记录实际使用的订单号
+                    'completed' => $completed,  // ✅ 记录是否为最终结算
                     'amount' => $amount,
                 ]);
 
                 if ($result['ok'] === 0 && $result['error'] === 'duplicate_settle') {
                     // ✅ 修复：atomicSettle 返回的是 'duplicate_settle'
-                    $this->logger->info('QT结算重复请求（Lua检测）', ['txnId' => $txnId]);
+                    $this->logger->info('QT结算重复请求（Lua检测）', [
+                        'txnId' => $txnId,
+                        'betId' => $betId,
+                        'orderNo' => $orderNo,
+                        'completed' => $completed
+                    ]);
                 }
 
             } else {
@@ -644,14 +676,6 @@ class QTGameController
                     'promo_code' => $params['promoCode'] ?? null,
                     'validity_days' => $params['validityDays'] ?? null,
                 ]);
-
-                // TODO: 根据业务需求，将活动状态保存到数据库
-                // 例如：创建或更新 player_bonus_promotions 表
-                // 状态变化：PROMOTED -> CLAIMED -> IN_PROGRESS -> COMPLETED
-                //          PROMOTED -> CLAIMED -> EXPIRED
-                //          PROMOTED -> DELETED
-                //          PROMOTED -> CANCELLED
-                //          PROMOTED -> CLAIMED -> FAILED
             } else {
                 $this->logger->warning('QT活动状态通知：玩家不存在（静默处理）', [
                     'playerId' => $params['playerId'] ?? ''

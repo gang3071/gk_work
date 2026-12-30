@@ -43,7 +43,7 @@ class RedisLuaScripts
      * ARGV[9] = 交易类型
      * ARGV[10] = 当前时间戳
      * ARGV[11] = 记录TTL (3600 = 1小时，极限内存优化)
-     * ARGV[12] = 余额TTL (3600 = 1小时)
+     * ARGV[12] = (已废弃) 余额TTL - 余额已改为永不过期
      * ARGV[13] = 创建时间字符串
      *
      * 返回值：
@@ -69,14 +69,22 @@ end
 local currentBalance = tonumber(redis.call('GET', KEYS[1])) or 0
 local betAmount = tonumber(ARGV[2]) or 0
 
--- 3. 余额检查
-if currentBalance < betAmount then
+-- 3. 余额检查（添加 0.01 容差以解决浮点数精度问题）
+local tolerance = 0.01
+if currentBalance + tolerance < betAmount then
     return cjson.encode({ok = 0, error = 'insufficient_balance', balance = currentBalance})
 end
 
 -- 4. 扣款
 local newBalance = currentBalance - betAmount
-redis.call('SETEX', KEYS[1], ARGV[12], newBalance)
+
+-- 防止负数余额
+if newBalance < 0 then
+    newBalance = 0
+end
+
+-- ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+redis.call('SET', KEYS[1], newBalance)
 
 -- 5. 设置幂等性锁
 redis.call('SETEX', KEYS[5], 300, 1)
@@ -101,10 +109,7 @@ redis.call('HMSET', KEYS[2],
 )
 redis.call('EXPIRE', KEYS[2], ARGV[11])
 
--- 7. 加入同步队列
-redis.call('ZADD', KEYS[3], ARGV[10], KEYS[2])
-
--- 8. 统计计数
+-- 7. 统计计数
 redis.call('INCR', KEYS[4])
 
 -- 9. 返回成功
@@ -126,13 +131,14 @@ LUA;
      * ARGV[3] = 结算类型 (settle/refund/jackpot/reward)
      * ARGV[4] = 当前时间戳
      * ARGV[5] = 记录TTL (3600 = 1小时)
-     * ARGV[6] = 余额TTL
+     * ARGV[6] = (已废弃) 余额TTL - 余额已改为永不过期
      * ARGV[7] = 玩家ID
      * ARGV[8] = 平台ID
      * ARGV[9] = 预格式化日期字符串 (Y-m-d H:i:s)
      * ARGV[10] = 平台代码（用于独立结算）
      * ARGV[11] = 订单号（用于独立结算）
      * ARGV[12] = 游戏代码（用于独立结算）
+     * ARGV[13] = 允许二次结算标记 ('1' 表示允许，用于补单场景)
      *
      * 返回值：
      * - success: {ok: 1, balance: 新余额, old_balance: 旧余额}
@@ -140,10 +146,12 @@ LUA;
      */
     public const LUA_ATOMIC_SETTLE = <<<'LUA'
 -- 1. 幂等性检查（先检查记录，再检查锁）
+local allowDuplicateSettle = ARGV[13] == '1'
 local betExists = redis.call('EXISTS', KEYS[2])
 if betExists == 1 then
     local settlementStatus = tonumber(redis.call('HGET', KEYS[2], 'settlement_status') or 0)
-    if settlementStatus == 1 then
+    -- ✅ 补单场景：允许二次结算，跳过 settlement_status 检查
+    if settlementStatus == 1 and not allowDuplicateSettle then
         local currentBalance = tonumber(redis.call('GET', KEYS[1])) or 0
         return cjson.encode({ok = 0, error = 'duplicate_settle', balance = currentBalance})
     end
@@ -164,33 +172,41 @@ end
 -- 2. 获取当前余额（防御性：确保即使 Redis 数据损坏也能得到有效数字）
 local currentBalance = tonumber(redis.call('GET', KEYS[1])) or 0
 local winAmount = tonumber(ARGV[1]) or 0
+local diffAmount = tonumber(ARGV[2]) or 0
 
--- 3. 更新余额（加钱）
-local newBalance = currentBalance
-if winAmount > 0 then
-    newBalance = currentBalance + winAmount
-    redis.call('SETEX', KEYS[1], ARGV[6], newBalance)
+-- 3. 补单场景：重新结算逻辑
+local balanceChange = winAmount
+if allowDuplicateSettle and betExists == 1 then
+    -- ✅ 补单：获取原结算金额，计算调整差额
+    local originalWin = tonumber(redis.call('HGET', KEYS[2], 'win') or 0)
+    balanceChange = winAmount - originalWin  -- 调整差额（可正可负）
+
+    -- 重新计算 diff（基于原下注金额）
+    local originalBet = tonumber(redis.call('HGET', KEYS[2], 'amount') or 0)
+    diffAmount = winAmount - originalBet
 end
 
--- 4. 设置幂等性锁
+-- 4. 更新余额（支持加钱和扣钱）
+local newBalance = currentBalance + balanceChange
+-- ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+redis.call('SET', KEYS[1], newBalance)
+
+-- 5. 设置幂等性锁
 redis.call('SETEX', KEYS[5], 300, 1)
 
--- 5. 根据之前检查的结果，更新相应记录
+-- 6. 根据之前检查的结果，更新相应记录
 
 if betExists == 1 then
     -- 更新 bet 记录 - ✅ 优化：不再存储 action_data，减少内存占用
     redis.call('HMSET', KEYS[2],
         'win', ARGV[1],
-        'diff', ARGV[2],
+        'diff', diffAmount,  -- ✅ 使用重新计算的 diff
         'settlement_status', 1,
         'transaction_type', ARGV[3],
         'settle_time', ARGV[4],
         'platform_action_at', ARGV[9],
         'status', 'pending'
     )
-
-    -- 更新同步队列（提升优先级）
-    redis.call('ZADD', KEYS[3], ARGV[4], KEYS[2])
 else
     -- bet 不存在，创建独立 settle 记录 - ✅ 优化：不再存储 original_data
     local finalOrderNo = ARGV[11]
@@ -214,14 +230,13 @@ else
         'created_at', ARGV[9]
     )
     redis.call('EXPIRE', KEYS[6], ARGV[5])
-    redis.call('ZADD', KEYS[3], ARGV[4], KEYS[6])
 end
 
--- 6. 统计计数
+-- 7. 统计计数
 redis.call('INCR', KEYS[4])
 
--- 7. 返回成功
-return cjson.encode({ok = 1, balance = newBalance, old_balance = currentBalance})
+-- 8. 返回成功（补单时返回调整差额和重新计算的 diff）
+return cjson.encode({ok = 1, balance = newBalance, old_balance = currentBalance, balance_change = balanceChange, recalculated_diff = diffAmount})
 LUA;
 
     /**
@@ -236,7 +251,7 @@ LUA;
      * ARGV[1] = 退款金额
      * ARGV[2] = 取消类型 (cancel/refund)
      * ARGV[3] = 当前时间戳
-     * ARGV[4] = 余额TTL
+     * ARGV[4] = (已废弃) 余额TTL - 余额已改为永不过期
      *
      * 返回值：
      * - success: {ok: 1, balance: 新余额, old_balance: 旧余额}
@@ -272,7 +287,8 @@ local refundAmount = tonumber(ARGV[1]) or 0
 
 -- 3. 退款
 local newBalance = currentBalance + refundAmount
-redis.call('SETEX', KEYS[1], ARGV[4], newBalance)
+-- ⚠️ 永不过期：余额是核心数据，Redis 是唯一实时标准
+redis.call('SET', KEYS[1], newBalance)
 
 -- 4. 设置幂等性锁
 redis.call('SETEX', KEYS[5], 300, 1)
@@ -284,9 +300,6 @@ if betExists == 1 then
         'cancel_time', ARGV[3],
         'status', 'pending'
     )
-
-    -- 更新同步队列
-    redis.call('ZADD', KEYS[3], ARGV[3], KEYS[2])
 end
 
 -- 6. 统计计数
@@ -423,8 +436,8 @@ LUA;
             $data['game_name'] ?? '',                        // ARGV[8]
             $transactionType,                                // ARGV[9]
             time(),                                          // ARGV[10]
-            3600,                                            // ARGV[11] - 1小时 TTL
-            3600,                                            // ARGV[12] - 余额 TTL
+            3600,                                            // ARGV[11] - 押注记录 TTL (1小时)
+            0,                                               // ARGV[12] - 已废弃：余额已改为永不过期
             $createdAt,                                      // ARGV[13]
         ];
 
@@ -464,6 +477,14 @@ LUA;
                 ]);
             }
 
+            // ✅ 格式化余额精度（避免科学计数法传递给第三方）
+            if (isset($decoded['balance'])) {
+                $decoded['balance'] = round((float)$decoded['balance'], 2);
+            }
+            if (isset($decoded['old_balance'])) {
+                $decoded['old_balance'] = round((float)$decoded['old_balance'], 2);
+            }
+
             // ✅ 实时推送：发布余额变化消息到 Redis Pub/Sub
             self::publishBalanceChange($playerId, $platform, [
                 'reason' => 'bet',
@@ -472,6 +493,11 @@ LUA;
                 'order_no' => $orderNo,
                 'amount' => -$betAmount,
             ]);
+        } else {
+            // 失败时也格式化余额
+            if (isset($decoded['balance'])) {
+                $decoded['balance'] = round((float)$decoded['balance'], 2);
+            }
         }
 
         return $decoded ?? [];
@@ -490,6 +516,7 @@ LUA;
      *   - game_code: 游戏代码（可选）
      *   - transaction_type: 交易类型（必需）
      *   - original_data: 原始数据（可选）
+     *   - allow_duplicate_settle: 允许二次结算（可选，布尔值，用于补单场景）
      * @return array
      * @throws \InvalidArgumentException 参数验证失败时抛出
      */
@@ -527,14 +554,15 @@ LUA;
             $diff,                                           // ARGV[2]
             $transactionType,                                // ARGV[3]
             $timestamp,                                      // ARGV[4]
-            3600,                                            // ARGV[5] - 1小时 TTL
-            3600,                                            // ARGV[6] - 余额 TTL
+            3600,                                            // ARGV[5] - 结算记录 TTL (1小时)
+            0,                                               // ARGV[6] - 已废弃：余额已改为永不过期
             $playerId,                                       // ARGV[7]
             $data['platform_id'],                            // ARGV[8]
             $dateTime,                                       // ARGV[9] - 预格式化日期
             $platform,                                       // ARGV[10] - 平台代码（独立结算用）
             $orderNo,                                        // ARGV[11] - 订单号（独立结算用）
             $data['game_code'] ?? '',                        // ARGV[12] - 游戏代码（独立结算用）
+            ($data['allow_duplicate_settle'] ?? false) ? '1' : '0',  // ARGV[13] - 允许二次结算（补单场景）
         ];
 
         // 执行 Lua 脚本（使用 work 连接池，确保 igaming 核心业务稳定）
@@ -581,6 +609,14 @@ LUA;
                 ]);
             }
 
+            // ✅ 格式化余额精度（避免科学计数法传递给第三方）
+            if (isset($decoded['balance'])) {
+                $decoded['balance'] = round((float)$decoded['balance'], 2);
+            }
+            if (isset($decoded['old_balance'])) {
+                $decoded['old_balance'] = round((float)$decoded['old_balance'], 2);
+            }
+
             // ✅ 实时推送：发布余额变化消息
             self::publishBalanceChange($playerId, $platform, [
                 'reason' => 'settle',
@@ -589,6 +625,11 @@ LUA;
                 'order_no' => $orderNo,
                 'amount' => $winAmount,
             ]);
+        } else {
+            // 失败时也格式化余额
+            if (isset($decoded['balance'])) {
+                $decoded['balance'] = round((float)$decoded['balance'], 2);
+            }
         }
 
         return $decoded ?? [];
@@ -659,7 +700,7 @@ LUA;
             $refundAmount,                                   // ARGV[1]
             $transactionType,                                // ARGV[2]
             time(),                                          // ARGV[3]
-            3600,                                            // ARGV[4] - 余额 TTL
+            0,                                               // ARGV[4] - 已废弃：余额已改为永不过期
         ];
 
         // 执行 Lua 脚本（使用 work 连接池，确保 igaming 核心业务稳定）
@@ -702,6 +743,14 @@ LUA;
                 ]);
             }
 
+            // ✅ 格式化余额精度（避免科学计数法传递给第三方）
+            if (isset($decoded['balance'])) {
+                $decoded['balance'] = round((float)$decoded['balance'], 2);
+            }
+            if (isset($decoded['old_balance'])) {
+                $decoded['old_balance'] = round((float)$decoded['old_balance'], 2);
+            }
+
             // ✅ 实时推送：发布余额变化消息
             self::publishBalanceChange($playerId, $platform, [
                 'reason' => 'cancel',
@@ -710,6 +759,11 @@ LUA;
                 'order_no' => $orderNo,
                 'amount' => $data['refund_amount'] ?? 0,
             ]);
+        } else {
+            // 失败时也格式化余额
+            if (isset($decoded['balance'])) {
+                $decoded['balance'] = round((float)$decoded['balance'], 2);
+            }
         }
 
         return $decoded ?? [];
@@ -732,7 +786,7 @@ LUA;
 
         $result = [];
         foreach ($playerIds as $index => $playerId) {
-            $result[$playerId] = (float)($balances[$index] ?? 0);
+            $result[$playerId] = round((float)($balances[$index] ?? 0), 2);
         }
 
         return $result;

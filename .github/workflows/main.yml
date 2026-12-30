@@ -1,17 +1,49 @@
 name: Work
 
-# 1. 触发条件：只有当 push 到 main 分支时才触发work
+# 触发条件：支持正式线和测试线的自动部署
 on:
   push:
     branches:
-      - main
-      # 如果你的后台项目是 master，就把上面那行改成 - master
+      - 'release/**'  # 仅发布分支触发（如 release/super9/v1.0.0、release/hotfix-login）
+
+# 🔒 并发控制：防止多个 release 分支同时部署导致覆盖
+concurrency:
+  group: gk-work-deploy-${{ github.ref }}  # 按分支分组（不同 release 分支排队）
+  cancel-in-progress: true  # 新推送自动取消旧的部署任务
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger Baota WebHook
-        # 2. 这里的 URL 替换成你从宝塔 WebHook 插件里复制出来的那个完整链接
+      - name: Extract branch name
+        shell: bash
+        run: echo "BRANCH_NAME=${GITHUB_REF#refs/heads/}" >> $GITHUB_ENV
+
+      - name: Deploy to production or test environment
         run: |
-          curl -k -X GET "https://34.80.234.173:35812/hook?access_key=ZbVfTXP8aMvRvlGW08F58fyxDpjQwCik2V2tMRhJSPAgNkkt&param=aaa"
+          echo "=================================================="
+          echo "📦 准备部署"
+          echo "   源分支: ${{ env.BRANCH_NAME }}"
+          echo "=================================================="
+
+          # 将分支名进行 URL 编码（/ → %2F）
+          # 例如: release/1.0.0.1 → release%2F1.0.0.1
+          BRANCH_PARAM=$(echo "${{ env.BRANCH_NAME }}" | sed 's/\//%2F/g')
+          echo "   URL参数: $BRANCH_PARAM"
+
+          # 根据分支名判断环境
+          echo ""
+          echo "🧪 目标环境: 测试线 (Test)"
+          echo "   服务器: 35.220.185.208"
+          WEBHOOK_URL="https://35.220.185.208:14843/hook?access_key=VA7Uj5LdFuBkmsnUB4bdw64ji89fffYF9Yb1N71i4OLpCPEE&param=$BRANCH_PARAM"
+          echo ""
+          echo "📡 触发 Webhook..."
+          if curl -k -X GET "$WEBHOOK_URL" -w "\n状态码: %{http_code}\n"; then
+            echo ""
+            echo "✅ Webhook 触发成功！"
+          else
+            echo ""
+            echo "❌ Webhook 触发失败！"
+            exit 1
+          fi
+          echo "=================================================="

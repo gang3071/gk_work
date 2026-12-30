@@ -76,9 +76,7 @@ class ATGGameController
     {
         try {
             $params = $request->post();
-            $this->log->info('atg余额查询记录', ['params' => $params]);
-            $data = $this->service->decrypt(array_merge(['token' => $request->header('token'), 'timestamp' => $request->header('timestamp')], $params));
-            $this->log->info('atg余额查询解密', ['data' => $data]);
+            $this->service->decrypt(array_merge(['token' => $request->header('token'), 'timestamp' => $request->header('timestamp')], $params));
             if ($this->service->error) {
                 return $this->error($this->service->error);
             }
@@ -102,7 +100,7 @@ class ATGGameController
         try {
             $params = $request->post();
             $data = $this->service->decrypt(array_merge(['token' => $request->header('token'), 'timestamp' => $request->header('timestamp')], $params));
-            $this->log->info('ATG下注请求（Lua原子）', ['order_no' => $data['betId'] ?? '']);
+
             if ($this->service->error) {
                 return $this->error($this->service->error);
             }
@@ -206,7 +204,6 @@ class ATGGameController
         try {
             $params = $request->post();
             $data = $this->service->decrypt(array_merge(['token' => $request->header('token'), 'timestamp' => $request->header('timestamp')], $params));
-            $this->log->info('ATG结算请求（Lua原子）', ['order_no' => $data['betId'] ?? '']);
             if ($this->service->error) {
                 return $this->error($this->service->error);
             }
@@ -305,7 +302,6 @@ class ATGGameController
         try {
             $params = $request->post();
             $data = $this->service->decrypt(array_merge(['token' => $request->header('token'), 'timestamp' => $request->header('timestamp')], $params));
-            $this->log->info('ATG退款请求（Lua原子）', ['order_no' => $data['betId'] ?? '']);
             if ($this->service->error) {
                 return $this->error($this->service->error);
             }

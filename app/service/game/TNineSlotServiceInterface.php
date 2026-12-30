@@ -20,6 +20,8 @@ use WebmanTech\LaravelHttpClient\Facades\Http;
  */
 class TNineSlotServiceInterface extends GameServiceFactory implements GameServiceInterface, SingleWalletServiceInterface
 {
+    use LimitGroupTrait;
+
     public string $method = 'POST';
     public string $successCode = '0';
     private mixed $apiDomain;
@@ -78,7 +80,7 @@ class TNineSlotServiceInterface extends GameServiceFactory implements GameServic
      * @throws GameException
      * @throws Exception
      */
-    public function doCurl(string $url, array $params = [], string $method = 'post'): mixed
+    public function doCurl(string $url, array $params = [], string $method = 'post', array $acceptCodes = []): mixed
     {
         $agentId = $this->config['agent_id'];
         $key = $this->config['api_key'];
@@ -88,7 +90,7 @@ class TNineSlotServiceInterface extends GameServiceFactory implements GameServic
         $params['apiKey'] = $key;
         $params['platform'] = 'T9SlotSeamless';
 
-        $response = Http::timeout(7)
+        $response = Http::timeout(10)
             ->asJson()
             ->post($this->config['api_domain'] . $url, $params);
 
@@ -107,7 +109,8 @@ class TNineSlotServiceInterface extends GameServiceFactory implements GameServic
             throw new Exception($errorMsg);
         }
 
-        if ($res['resultCode'] != 'OK') {
+        $resultCode = $res['resultCode'] ?? '';
+        if ($resultCode != 'OK' && !in_array($resultCode, $acceptCodes)) {
             $errorMsg = 'T9 API错误: ' . ($res['resultCode'] ?? '未知错误') . ' - ' . ($res['message'] ?? $response->body());
             $this->log->error($url, ['params' => $params, 'response' => $response->body(), 'result_code' => $res['resultCode'] ?? 'null']);
             throw new Exception($errorMsg);
@@ -128,7 +131,7 @@ class TNineSlotServiceInterface extends GameServiceFactory implements GameServic
             'gameAccount' => $this->player->uuid, // todo后期需要处理每个用户不同的agentid带入
             'currency' => 'TWD',
         ];
-        $response = $this->doCurl('/CreatePlayer', $params);
+        $response = $this->doCurl('/CreatePlayer', $params, 'post', ['GameAccount_EXIST']);
         $this->log->info('createPlayer', [$response]);
         return $response;
     }
@@ -203,6 +206,19 @@ class TNineSlotServiceInterface extends GameServiceFactory implements GameServic
             'language' => 'zh_TW',
             'isMobileLogin' => true,
         ];
+
+        // T9 電子限紅：店家分配的限紅組 → 否則平台預設限紅組
+        $limitGroupConfig = $this->getLimitGroupConfig('tnine_slot_server');
+        if ($this->hasLimitGroupConfigData($limitGroupConfig)) {
+            $configData = $limitGroupConfig->config_data;
+            if (isset($configData['min']) && $configData['min'] !== '') {
+                $params['minBetLimit'] = $configData['min'];
+            }
+            if (isset($configData['max']) && $configData['max'] !== '') {
+                $params['maxBetLimit'] = $configData['max'];
+            }
+        }
+
         $res = $this->doCurl('/Login', $params);
         $this->log->info('lobbyLogin', [$res]);
 
