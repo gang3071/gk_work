@@ -99,6 +99,11 @@ class MtGameController
     {
         try {
             $params = $request->post();
+            $signatureError = $this->validateApiRequest($request);
+
+            if ($signatureError) {
+                return $signatureError;
+            }
 
             $data = $this->service->decrypt($params['msg']);
             Log::channel('mt_server')->info('MT余额查询记录', ['params' => $data]);
@@ -129,6 +134,11 @@ class MtGameController
     {
         try {
             $params = $request->post();
+            $signatureError = $this->validateApiRequest($request);
+
+            if ($signatureError) {
+                return $signatureError;
+            }
 
             // 1. 解密和验证
             $data = $this->service->decrypt($params['msg']);
@@ -141,7 +151,7 @@ class MtGameController
             // 2. 验证必需参数
             $validationError = $this->validateRequiredParams(
                 $data,
-                ['user_id', 'bet_sn', 'order_money'],
+                ['user_id', 'bet_sn', 'order_money', 'game_code'],
                 '下注'
             );
             if ($validationError) {
@@ -168,8 +178,8 @@ class MtGameController
                 'platform_id' => $this->service->platform->id,
                 'amount' => $data['order_money'],
                 'game_code' => $data['game_code'],
-                'game_type' => $data['gameType'] ?? '',
-                'game_name' => $data['gameName'] ?? '',
+                'game_type' => $data['game_code'] ?? '',
+                'game_name' => $data['game_name'] ?? '',
                 'transaction_type' => TransactionType::BET,
                 'original_data' => $data,
             ];
@@ -202,8 +212,8 @@ class MtGameController
                     'platform_id' => $this->service->platform->id,
                     'amount' => $data['order_money'],
                     'game_code' => $data['game_code'] ?? '',
-                    'game_type' => $data['gameType'] ?? '',
-                    'game_name' => $data['gameName'] ?? '',
+                    'game_type' => $data['game_code'] ?? '',
+                    'game_name' => $data['game_name'] ?? '',
                     'original_data' => $data,
                     // ✅ 传入余额数据供 Worker 推送
                     'balance_before' => $result['old_balance'] ?? 0,
@@ -254,6 +264,11 @@ class MtGameController
     {
         try {
             $params = $request->post();
+            $signatureError = $this->validateApiRequest($request);
+
+            if ($signatureError) {
+                return $signatureError;
+            }
 
             // 1. 解密和验证
             $data = $this->service->decrypt($params['msg']);
@@ -280,12 +295,13 @@ class MtGameController
             }
 
             $orderNo = (string)($data['bet_sn']);
+            $refundAmount = getBetAmountWithFallback('MT', $orderNo, $player->id, $this->service->platform->id);
 
             // 4. Lua 原子取消
             $luaParams = [
                 'order_no' => $orderNo,
                 'platform_id' => $this->service->platform->id,
-                'refund_amount' => $data['bet'],
+                'refund_amount' => $refundAmount,
                 'transaction_type' => TransactionType::CANCEL,
                 'original_data' => $data,
             ];
@@ -308,7 +324,7 @@ class MtGameController
                 'ok' => $result['ok'],
                 'balance' => $result['balance'],
                 'order_no' => $orderNo,
-                'refund_amount' => $data['bet'],
+                'refund_amount' => $refundAmount,
             ]);
 
             // 保存取消记录到 Redis
@@ -317,7 +333,7 @@ class MtGameController
                     'order_no' => $orderNo,
                     'player_id' => $player->id,
                     'platform_id' => $this->service->platform->id,
-                    'refund_amount' => $data['bet'],
+                    'refund_amount' => $refundAmount,
                     'original_data' => $data,
                     'balance_before' => $result['old_balance'] ?? 0,
                     'balance_after' => $result['balance'],
@@ -363,6 +379,11 @@ class MtGameController
     {
         try {
             $params = $request->post();
+            $signatureError = $this->validateApiRequest($request);
+
+            if ($signatureError) {
+                return $signatureError;
+            }
 
             // 1. 解密和验证
             $data = $this->service->decrypt($params['msg']);
@@ -491,6 +512,11 @@ class MtGameController
     {
         try {
             $params = $request->post();
+            $signatureError = $this->validateApiRequest($request);
+
+            if ($signatureError) {
+                return $signatureError;
+            }
 
             // 1. 解密和验证
             $data = $this->service->decrypt($params['msg']);
@@ -617,6 +643,11 @@ class MtGameController
     {
         try {
             $params = $request->post();
+            $signatureError = $this->validateApiRequest($request);
+
+            if ($signatureError) {
+                return $signatureError;
+            }
 
             // 1. 解密和验证
             $data = $this->service->decrypt($params['msg']);
@@ -721,7 +752,7 @@ class MtGameController
     {
         $responseData = [
             'code' => self::API_CODE_SUCCESS, // 使用业务状态码常量
-            'msg' => $message ?: self::API_CODE_MAP[self::API_CODE_SUCCESS],
+            'message' => $message ?: self::API_CODE_MAP[self::API_CODE_SUCCESS],
             'timestamp' => time(),
             'data' => $data,
         ];
@@ -776,6 +807,45 @@ class MtGameController
     }
 
     /**
+     * 验证 MT 商户 API 请求标头与签名
+     */
+    private function validateApiRequest(Request $request): ?Response
+    {
+        $params = $request->post();
+        $msg = $params['msg'] ?? '';
+        $apici = (string) $request->header('APICI', '');
+        $apisi = strtolower((string) $request->header('APISI', ''));
+        $apits = (string) $request->header('APITS', '');
+
+        if ($msg === '' || $apici === '' || $apisi === '' || $apits === '') {
+            return $this->error(self::API_CODE_INVALID_PARAM);
+        }
+
+        if (!ctype_digit($apits) || abs(time() - (int) $apits) > 30) {
+            return $this->error(self::API_CODE_INVALID_PARAM);
+        }
+
+        $config = config('game_platform.MT');
+
+        if (($config['client_id'] ?? '') === '' || !hash_equals((string) $config['client_id'], $apici)) {
+            return $this->error(self::API_CODE_INVALID_PARAM);
+        }
+
+        $expectedSignature = md5(
+            $apits .
+            ($config['client_secret'] ?? '') .
+            $apici .
+            $msg
+        );
+
+        if (!hash_equals($expectedSignature, $apisi)) {
+            return $this->error(self::API_CODE_DECRYPT_ERROR);
+        }
+
+        return null;
+    }
+
+    /**
      * 验证必需参数
      *
      * @param array $data 解密后的数据
@@ -786,7 +856,7 @@ class MtGameController
     private function validateRequiredParams(array $data, array $requiredFields, string $action): ?Response
     {
         foreach ($requiredFields as $field) {
-            if (!isset($data[$field])) {
+            if (!isset($data[$field]) || $data[$field] === null || $data[$field] === '') {
                 Log::channel('mt_server')->error("MT{$action}请求缺少{$field}参数", [
                     'data' => $data,
                     'required_fields' => $requiredFields,

@@ -555,7 +555,7 @@ class MTServiceInterface extends GameServiceFactory implements GameServiceInterf
         if (empty($data)) {
             return $this->error = MtGameController::API_CODE_DECRYPT_ERROR;
         }
-        if (empty($data['system_code']) || $data['system_code'] != $this->config['system_code']) {
+        if (empty($data['user_id']) || empty($data['system_code']) || $data['system_code'] != $this->config['system_code']) {
             return $this->error = MtGameController::API_CODE_INVALID_PARAM;
         }
 
