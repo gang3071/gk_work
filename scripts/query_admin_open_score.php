@@ -254,7 +254,7 @@ foreach ($chRows as $chRow) {
         'gaming_uid'  => $gamingUid,
         'is_admin_ch' => $isAdminCh,
         'is_admin_my' => $isAdminMy,
-        'is_admin'    => $isAdminOp,
+        'is_admin'    => $isAdminCh || $isAdminMy,
         'has_player'  => $hasPLayer,
         'is_danger'   => $isDanger,
     ];
