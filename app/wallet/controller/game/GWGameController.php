@@ -337,9 +337,18 @@ class GWGameController
 
             $player = $this->service->player;
             $orderNo = $body['betId'];  // 單號
+
+            // ✅ 先确认下注记录是否存在
+            $betRecordKey = "game:record:bet:{$this->platform}:{$orderNo}";
+            if (!\support\Redis::exists($betRecordKey)) {
+                $this->log->warning('取消下注：訂單不存在', ['order_no' => $orderNo]);
+                return self::error(self::API_CODE_ORDER_NOT_EXIST);
+            }
+
             $refundAmount = getBetAmountWithFallback($this->platform, $orderNo, $player->id, $this->service->platform->id);
 
-            if ($refundAmount != $body['amount']) {
+            // ✅ 金额校验：仅在能读取到原始下注额时才对比（允许 0.01 浮点误差）
+            if ($refundAmount > 0 && abs($refundAmount - abs((float)$body['amount'])) > 0.01) {
                 $this->log->error('取消下注金額不一致', [
                     'order_no' => $orderNo,
                     'refundAmount' => $refundAmount,
@@ -348,6 +357,9 @@ class GWGameController
 
                 return self::error(self::API_CODE_INVALID_PARAM);
             }
+
+            // 退款金額：优先使用 Redis 读取的原始下注额，降级使用平台传入的值
+            $refundAmount = $refundAmount > 0 ? $refundAmount : abs((float)$body['amount']);
 
             $luaParams = [
                 'order_no' => $orderNo,
