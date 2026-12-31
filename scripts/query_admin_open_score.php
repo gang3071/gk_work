@@ -265,87 +265,79 @@ foreach ($chRows as $chRow) {
 
 // ══════════════════════════════════════════════════
 // Step 3.5: 对危险记录，查前后心跳确定实际上分量
+// 每条记录单独查精确时间段（±2分钟），避免整月批量查时 LIMIT 不足
 // ══════════════════════════════════════════════════
-$dangerResults = array_filter($results, fn($r) => $r['is_danger']);
-if (!empty($dangerResults)) {
-    // 收集危险记录涉及的机台ID和时间范围
-    $hbMachineIds = [];
-    $hbMinTs = PHP_INT_MAX;
-    $hbMaxTs = 0;
-    foreach ($dangerResults as $r) {
-        $hbMachineIds[] = (int)$r['ch']['machine_id'];
-        $ts = strtotime($r['ch']['datetime']);
-        $hbMinTs = min($hbMinTs, $ts);
-        $hbMaxTs = max($hbMaxTs, $ts);
-    }
-    $hbMachineIds = array_unique($hbMachineIds);
-    $hbFrom = date('Y-m-d H:i:s', $hbMinTs - 120); // 前2分钟
-    $hbTo   = date('Y-m-d H:i:s', $hbMaxTs + 120); // 后2分钟
-    $hbIdList = implode(',', $hbMachineIds);
+function queryHeartbeatDiff(int $machineId, int $cmdTs, string $chHost, int $chPort,
+                             string $chUser, string $chPass, string $chDb, string $chTable): array
+{
+    $hbFrom = date('Y-m-d H:i:s', $cmdTs - 120);
+    $hbTo   = date('Y-m-d H:i:s', $cmdTs + 120);
+    $sql = "SELECT datetime, visitParamExtractInt(machine_state, 'point') AS point
+            FROM {$chDb}.{$chTable}
+            WHERE action = 'heartbeat'
+              AND machine_id = {$machineId}
+              AND datetime >= '{$hbFrom}'
+              AND datetime <= '{$hbTo}'
+            ORDER BY datetime ASC
+            LIMIT 500
+            FORMAT JSONEachRow";
 
-    $hbSql = "SELECT
-        datetime,
-        machine_id,
-        visitParamExtractInt(machine_state, 'point') AS point
-    FROM {$CH_DATABASE}.{$CH_TABLE}
-    WHERE action = 'heartbeat'
-      AND machine_id IN ({$hbIdList})
-      AND datetime >= '{$hbFrom}'
-      AND datetime <= '{$hbTo}'
-    ORDER BY machine_id ASC, datetime ASC
-    LIMIT 50000
-    FORMAT JSONEachRow";
-
-    $hbCh = curl_init("http://{$CH_HOST}:{$CH_PORT}/");
-    curl_setopt_array($hbCh, [
+    $ch = curl_init("http://{$chHost}:{$chPort}/");
+    curl_setopt_array($ch, [
         CURLOPT_POST           => true,
-        CURLOPT_POSTFIELDS     => $hbSql,
+        CURLOPT_POSTFIELDS     => $sql,
         CURLOPT_RETURNTRANSFER => true,
-        CURLOPT_TIMEOUT        => 30,
-        CURLOPT_USERPWD        => "{$CH_USER}:{$CH_PASSWORD}",
+        CURLOPT_TIMEOUT        => 10,
+        CURLOPT_USERPWD        => "{$chUser}:{$chPass}",
         CURLOPT_HTTPHEADER     => ['Content-Type: text/plain; charset=utf-8'],
     ]);
-    $hbBody = curl_exec($hbCh);
-    $hbCode = curl_getinfo($hbCh, CURLINFO_HTTP_CODE);
-    curl_close($hbCh);
+    $body = curl_exec($ch);
+    $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
 
-    // 按机台分组心跳（已按 datetime ASC 排序）
-    $hbByMachine = [];
-    if ($hbCode === 200) {
-        foreach (explode("\n", trim($hbBody)) as $line) {
-            $line = trim($line);
-            if (!$line) continue;
-            $hb = json_decode($line, true);
-            if ($hb) $hbByMachine[$hb['machine_id']][] = $hb;
+    if ($code !== 200) return [];
+
+    $rows = [];
+    foreach (explode("\n", trim($body)) as $line) {
+        $line = trim($line);
+        if (!$line) continue;
+        $hb = json_decode($line, true);
+        if ($hb) $rows[] = $hb;
+    }
+
+    $pointBefore = null;
+    $pointAfter  = null;
+    foreach ($rows as $hb) {
+        $hbTs = strtotime($hb['datetime']);
+        if ($hbTs <= $cmdTs) {
+            $pointBefore = (int)$hb['point'];
+        } elseif ($pointAfter === null && $hbTs > $cmdTs) {
+            $pointAfter = (int)$hb['point'];
         }
     }
 
-    // 对每条危险记录，找命令时间前后最近的心跳
-    foreach ($results as &$r) {
-        if (!$r['is_danger']) continue;
-        $machineId = (int)$r['ch']['machine_id'];
-        $cmdTs     = strtotime($r['ch']['datetime']);
-        if (!isset($hbByMachine[$machineId])) continue;
-
-        $pointBefore = null;
-        $pointAfter  = null;
-        foreach ($hbByMachine[$machineId] as $hb) {
-            $hbTs = strtotime($hb['datetime']);
-            if ($hbTs <= $cmdTs) {
-                $pointBefore = (int)$hb['point']; // 滚动更新，取最近的前心跳
-            } elseif ($pointAfter === null && $hbTs > $cmdTs) {
-                $pointAfter = (int)$hb['point'];  // 第一个后心跳
-            }
-        }
-
-        if ($pointBefore !== null && $pointAfter !== null) {
-            $r['point_before']  = $pointBefore;
-            $r['point_after']   = $pointAfter;
-            $r['actual_open']   = max(0, $pointAfter - $pointBefore);
-        }
-    }
-    unset($r);
+    if ($pointBefore === null || $pointAfter === null) return [];
+    return [
+        'point_before' => $pointBefore,
+        'point_after'  => $pointAfter,
+        'actual_open'  => max(0, $pointAfter - $pointBefore),
+    ];
 }
+
+foreach ($results as &$r) {
+    if (!$r['is_danger']) continue;
+    $diff = queryHeartbeatDiff(
+        (int)$r['ch']['machine_id'],
+        strtotime($r['ch']['datetime']),
+        $CH_HOST, $CH_PORT, $CH_USER, $CH_PASSWORD, $CH_DATABASE, $CH_TABLE
+    );
+    if (!empty($diff)) {
+        $r['point_before'] = $diff['point_before'];
+        $r['point_after']  = $diff['point_after'];
+        $r['actual_open']  = $diff['actual_open'];
+    }
+}
+unset($r);
 
 // 批量查玩家 UUID
 $allGamingUids = array_unique(array_filter(array_column($results, 'gaming_uid')));
