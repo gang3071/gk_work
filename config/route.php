@@ -110,7 +110,7 @@ Route::group('/single-wallet', function () {
     Route::group('/tnine-channel', function () {
         Route::post('/balance', [\app\wallet\controller\game\TNineGameController::class, 'balance']);
         Route::post('/bet', [\app\wallet\controller\game\TNineGameController::class, 'bet']);
-        Route::post('/notice', [\app\wallet\controller\game\TNineGameController::class, 'betResult']);
+        Route::post('/betSettle', [\app\wallet\controller\game\TNineGameController::class, 'betResult']);
     });
     Route::group('/tnine-solt-channel',function(){
         // 获取玩家钱包
